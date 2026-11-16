@@ -54,7 +54,7 @@ fn test_compress_workpool() {
         let inner_ret = BrotliEncoderCompressWorkPool(
             wp,
             params.len(),
-            params[..].as_ptr() as *const u32,
+            params[..].as_ptr(),
             values[..].as_ptr(),
             input.len(),
             input[..].as_ptr(),
@@ -108,7 +108,7 @@ fn test_compress_empty_workpool() {
         let inner_ret = BrotliEncoderCompressWorkPool(
             wp,
             params.len(),
-            params[..].as_ptr() as *const u32,
+            params[..].as_ptr(),
             values[..].as_ptr(),
             input.len(),
             input[..].as_ptr(),
@@ -161,7 +161,7 @@ fn test_compress_empty_multi_raw() {
     let ret = unsafe {
         BrotliEncoderCompressMulti(
             params.len(),
-            params[..].as_ptr() as *const u32,
+            params[..].as_ptr(),
             values[..].as_ptr(),
             input.len(),
             input[..].as_ptr(),
@@ -211,7 +211,7 @@ fn test_compress_null_multi_raw() {
     let ret = unsafe {
         BrotliEncoderCompressMulti(
             params.len(),
-            params[..].as_ptr() as *const u32,
+            params[..].as_ptr(),
             values[..].as_ptr(),
             0,
             core::ptr::null(),
@@ -262,7 +262,7 @@ fn test_compress_empty_multi_raw_one_thread() {
     let ret = unsafe {
         BrotliEncoderCompressMulti(
             params.len(),
-            params[..].as_ptr() as *const u32,
+            params[..].as_ptr(),
             values[..].as_ptr(),
             input.len(),
             input[..].as_ptr(),
@@ -313,7 +313,7 @@ fn test_compress_empty_multi_catable() {
     let ret = unsafe {
         BrotliEncoderCompressMulti(
             params.len(),
-            params[..].as_ptr() as *const u32,
+            params[..].as_ptr(),
             values[..].as_ptr(),
             input.len(),
             input[..].as_ptr(),
@@ -344,6 +344,35 @@ fn test_compress_empty_multi_catable() {
   }
     assert_eq!(rt_size, input.len());
     assert_eq!(&rt_buffer[..rt_size], &input[..]);
+}
+
+// A key from C that isn't a declared BrotliEncoderParameter is read as a plain
+// integer and rejected, rather than forming an invalid enum discriminant.
+#[test]
+fn test_compress_multi_rejects_unknown_param_key() {
+    // The keys below are laid out as C ints, which is the enum's width here.
+    assert_eq!(core::mem::size_of::<BrotliEncoderParameter>(), 4);
+    let input = [b'a'; 64];
+    let keys = [BrotliEncoderParameter::BROTLI_PARAM_QUALITY as u32, 0xffff];
+    let values = [3u32, 0];
+    let mut encoded = [0u8; 256];
+    let mut encoded_size = encoded.len();
+    let ret = unsafe {
+        BrotliEncoderCompressMulti(
+            keys.len(),
+            keys.as_ptr() as *const BrotliEncoderParameter,
+            values.as_ptr(),
+            input.len(),
+            input.as_ptr(),
+            &mut encoded_size,
+            encoded.as_mut_ptr(),
+            4,
+            None,
+            None,
+            core::ptr::null_mut(),
+        )
+    };
+    assert_eq!(ret, 0);
 }
 
 // Number of blocks a C allocator pair has handed out and not yet taken back.
@@ -382,9 +411,9 @@ extern "C" fn tracking_free(opaque: *mut c_void, address: *mut c_void) {
 fn test_compress_multi_one_thread_frees_encoder_state() {
     let input = b"the quick brown fox jumps over the lazy dog, the quick brown fox";
     let params = [
-        BrotliEncoderParameter::BROTLI_PARAM_QUALITY as u32,
-        BrotliEncoderParameter::BROTLI_PARAM_LGWIN as u32,
-        BrotliEncoderParameter::BROTLI_PARAM_SIZE_HINT as u32,
+        BrotliEncoderParameter::BROTLI_PARAM_QUALITY,
+        BrotliEncoderParameter::BROTLI_PARAM_LGWIN,
+        BrotliEncoderParameter::BROTLI_PARAM_SIZE_HINT,
     ];
     let values = [11u32, 16, input.len() as u32];
     let mut encoded_size = BrotliEncoderMaxCompressedSizeMulti(input.len(), 1);
@@ -425,8 +454,8 @@ fn test_compress_multi_reports_zopfli_allocation_failure() {
 
     let input = [b'a'; INPUT_LEN];
     let params = [
-        BrotliEncoderParameter::BROTLI_PARAM_QUALITY as u32,
-        BrotliEncoderParameter::BROTLI_PARAM_LGWIN as u32,
+        BrotliEncoderParameter::BROTLI_PARAM_QUALITY,
+        BrotliEncoderParameter::BROTLI_PARAM_LGWIN,
     ];
     let values = [11, 10];
     let mut encoded = [0; 2048];
