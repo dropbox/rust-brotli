@@ -31,6 +31,10 @@ name = "brotli"
 doc = false
 name = "catbrotli"
 
+[[example]]
+name = "funfoobar"
+required-features = ["std"]
+
 [[test]]
 name = "truncated_worker_dictionary"
 required-features = ["std"]
