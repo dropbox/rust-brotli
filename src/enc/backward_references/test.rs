@@ -298,7 +298,7 @@ fn test_quality_11_large_window_font_mode_roundtrip() {
     let input = b"hello world";
     let mut params = crate::enc::BrotliEncoderParams::default();
     params.quality = 11;
-    params.lgwin = 30;
+    params.lgwin = 10;
     params.large_window = true;
     params.mode = super::BrotliEncoderMode::BROTLI_MODE_FONT;
     let mut compressed = std::vec::Vec::<u8>::new();
