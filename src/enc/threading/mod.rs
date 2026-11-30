@@ -506,6 +506,7 @@ where
             }
         }
         if setup_error {
+            hasher.free(alloc_per_thread[num_threads - 1].0.unwrap_input().0);
             let mut setup_result = Err(BrotliEncoderThreadError::OtherThreadPanic);
             for thread in alloc_per_thread.iter_mut() {
                 match mem::replace(
