@@ -1251,6 +1251,11 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
         }
         let has_optional_hasher = !matches!(self.hasher_, UnionHasher::Uninit);
         self.custom_dictionary_size = core::num::NonZeroUsize::new(dict_size);
+        if let UnionHasher::H10(ref mut hasher) = self.hasher_ {
+            // The precomputed tree was built over contiguous input. Set the
+            // dictionary boundary now that the tree belongs to this stream.
+            hasher.ringbuffer_break = self.custom_dictionary_size;
+        }
         self.copy_input_to_ring_buffer(dict_size, dict);
         self.last_flush_pos_ = dict_size as u64;
         self.last_processed_pos_ = dict_size as u64;
