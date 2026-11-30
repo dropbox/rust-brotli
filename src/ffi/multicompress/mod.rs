@@ -1,7 +1,7 @@
 #![cfg(not(feature = "safe"))]
 mod test;
 
-use alloc::SliceWrapper;
+use crate::memory::SliceWrapper;
 use core::cmp::min;
 #[cfg(all(feature = "std", not(feature = "pass-through-ffi-panics")))]
 use std::io::Write;

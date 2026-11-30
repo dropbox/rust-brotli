@@ -1,7 +1,7 @@
 use core;
 use core::cmp::min;
 
-use super::super::alloc::{SliceWrapper, SliceWrapperMut};
+use crate::memory::{SliceWrapper, SliceWrapperMut};
 use super::interface::Freezable;
 #[derive(Copy, Clone, Default, Debug)]
 pub struct InputReference<'a> {

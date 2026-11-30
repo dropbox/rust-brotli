@@ -16,7 +16,7 @@ use brotli::enc::{
     compress_multi_no_threadpool, BrotliAlloc, BrotliEncoderMaxCompressedSizeMulti,
     BrotliEncoderParams, BrotliEncoderThreadError, Owned, SendAlloc, StandardAlloc,
 };
-use brotli::{Allocator, SliceWrapper};
+use brotli::{Allocator, CheckedAllocator};
 
 const WORKERS: usize = 2;
 const QUALITY_ERROR: &str = "quality must be an integer from 0 to 11 or 9.5";
@@ -61,7 +61,7 @@ struct ShortAllocation;
 struct RaceAllocator {
     worker: usize,
     race: Arc<Race>,
-    inner: StandardAlloc,
+    inner: CheckedAllocator<StandardAlloc>,
 }
 
 impl<T: Clone + Default> Allocator<T> for RaceAllocator {
@@ -69,7 +69,7 @@ impl<T: Clone + Default> Allocator<T> for RaceAllocator {
 
     fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory {
         let memory = if len == 0 || mem::size_of::<T>() == 0 {
-            self.inner.alloc_cell(len)
+            self.inner.try_alloc_cell(len).unwrap_or_default()
         } else {
             ALLOCATIONS_LEFT.with(|left| {
                 // Each worker owns one countdown. Start both at their first allocation.
@@ -77,7 +77,7 @@ impl<T: Clone + Default> Allocator<T> for RaceAllocator {
                     self.race.start.wait();
                     self.race.countdowns[self.worker].load(Ordering::Relaxed)
                 });
-                let memory = self.inner.alloc_cell(len);
+                let memory = self.inner.try_alloc_cell(len).unwrap_or_default();
                 left.set(Some(previous.saturating_sub(1)));
                 if previous != 0
                     && self.race.tick(self.worker, previous)
@@ -93,7 +93,7 @@ impl<T: Clone + Default> Allocator<T> for RaceAllocator {
     }
 
     fn free_cell(&mut self, memory: Self::AllocatedMemory) {
-        self.inner.free_cell(memory);
+        self.inner.free_cell::<T>(memory);
     }
 }
 
@@ -168,7 +168,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             RaceAllocator {
                 worker,
                 race: Arc::clone(&race),
-                inner: StandardAlloc::default(),
+                inner: CheckedAllocator(StandardAlloc::default()),
             },
             UnionHasher::Uninit,
         )

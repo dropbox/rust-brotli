@@ -1,4 +1,3 @@
-use alloc::{Allocator, SliceWrapper, SliceWrapperMut};
 use core;
 use core::cmp::min;
 
@@ -6,10 +5,10 @@ use super::{
     fix_unbroken_len, kHashMul32, AnyHasher, BrotliEncoderParams, CloneWithAlloc, H9Opts,
     HasherSearchResult, HowPrepared, Struct1,
 };
-use crate::enc::combined_alloc::allocate;
 use crate::enc::static_dict::{
     BrotliDictionary, FindMatchLengthWithLimit, BROTLI_UNALIGNED_LOAD32,
 };
+use crate::memory::{try_alloc_cell, try_copy_slice, Allocator, SliceWrapper, SliceWrapperMut};
 use crate::enc::util::floatX;
 
 pub const kInfinity: floatX = 1.7e38;
@@ -45,6 +44,14 @@ impl Default for ZopfliNode {
 pub trait Allocable<T: Copy, AllocT: Allocator<T>> {
     fn new(m: &mut AllocT, init: T) -> Self;
     fn new_uninit(m: &mut AllocT) -> Self;
+
+    /// Allocates without an initializer and returns `None` on allocation failure.
+    fn try_new_uninit(m: &mut AllocT) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        Some(Self::new_uninit(m))
+    }
     fn free(&mut self, m: &mut AllocT);
 }
 pub trait H10Params {
@@ -70,11 +77,7 @@ pub struct H10Buckets<AllocU32: Allocator<u32>>(AllocU32::AllocatedMemory);
 
 impl<AllocU32: Allocator<u32>> H10Buckets<AllocU32> {
     fn try_new(m: &mut AllocU32, initializer: u32) -> Option<Self> {
-        let mut buckets = Self::new_uninit(m);
-        if buckets.slice().len() < 1 << BUCKET_BITS {
-            buckets.free(m);
-            return None;
-        }
+        let mut buckets = Self::try_new_uninit(m)?;
         buckets.slice_mut().fill(initializer);
         Some(buckets)
     }
@@ -85,7 +88,10 @@ impl<AllocU32: Allocator<u32>> Allocable<u32, AllocU32> for H10Buckets<AllocU32>
         Self::try_new(m, initializer).expect("failed to allocate H10 buckets")
     }
     fn new_uninit(m: &mut AllocU32) -> H10Buckets<AllocU32> {
-        H10Buckets::<AllocU32>(m.alloc_cell(1 << BUCKET_BITS))
+        Self::try_new_uninit(m).unwrap_or_else(|| Self(AllocU32::AllocatedMemory::default()))
+    }
+    fn try_new_uninit(m: &mut AllocU32) -> Option<Self> {
+        try_alloc_cell(m, 1 << BUCKET_BITS).map(Self)
     }
     fn free(&mut self, m: &mut AllocU32) {
         m.free_cell(core::mem::take(&mut self.0));
@@ -171,13 +177,13 @@ pub(crate) fn try_initialize_h10<AllocU32: Allocator<u32>>(
     let window_mask = (1 << params.lgwin) - 1;
     let invalid_pos = 0u32.wrapping_sub(window_mask);
     let mut buckets = H10Buckets::try_new(m32, invalid_pos)?;
-    let forest_len = num_nodes * 2;
-    let forest = allocate(m32, forest_len);
-    if forest.slice().len() < forest_len {
-        m32.free_cell(forest);
-        buckets.free(m32);
-        return None;
-    }
+    let forest = match try_alloc_cell(m32, num_nodes * 2) {
+        Some(forest) => forest,
+        None => {
+            buckets.free(m32);
+            return None;
+        }
+    };
     Some(H10 {
         common: Struct1 {
             params: params.hasher,
@@ -208,27 +214,28 @@ where
     }
 
     pub(crate) fn try_clone_with_alloc(&self, m: &mut AllocU32) -> Option<Self> {
-        let mut buckets = Buckets::new_uninit(m);
+        let mut buckets = Buckets::try_new_uninit(m)?;
         if buckets.slice().len() != self.buckets_.slice().len() {
             buckets.free(m);
             return None;
         }
         buckets.slice_mut().clone_from_slice(self.buckets_.slice());
-        let mut ret = Self {
+        let forest = match try_copy_slice(m, self.forest.slice()) {
+            Some(forest) => forest,
+            None => {
+                buckets.free(m);
+                return None;
+            }
+        };
+        Some(Self {
             window_mask_: self.window_mask_,
             common: self.common.clone(),
             buckets_: buckets,
             invalid_pos_: self.invalid_pos_,
-            forest: allocate::<u32, _>(m, self.forest.len()),
+            forest,
             _params: core::marker::PhantomData::<Params>,
             ringbuffer_break: self.ringbuffer_break,
-        };
-        if ret.forest.slice().len() != self.forest.slice().len() {
-            ret.free(m);
-            return None;
-        }
-        ret.forest.slice_mut().clone_from_slice(self.forest.slice());
-        Some(ret)
+        })
     }
 }
 

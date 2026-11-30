@@ -1,5 +1,4 @@
-pub use alloc::Allocator;
-use alloc::SliceWrapper;
+pub use crate::memory::Allocator;
 
 #[cfg(feature = "std")]
 use alloc_stdlib::StandardAlloc;
@@ -443,6 +442,8 @@ macro_rules! implement_allocator {
             >
         {
             type AllocatedMemory = $sub_type_name;
+            // Forward the raw allocator trait contract to the selected allocator.
+            #[allow(clippy::disallowed_methods)]
             fn alloc_cell(
                 &mut self,
                 size: usize,
@@ -520,47 +521,3 @@ implement_allocator!(
     AllocZopfliNode::AllocatedMemory,
     alloc_zn
 );
-
-/// Allocates memory, using default empty memory for a zero-length request.
-pub(crate) fn allocate<T, A: Allocator<T>>(alloc: &mut A, len: usize) -> A::AllocatedMemory {
-    if len == 0 {
-        alloc_default::<T, A>()
-    } else {
-        A::alloc_cell(alloc, len)
-    }
-}
-
-/// Helper function to create an empty allocator object
-pub(crate) fn alloc_default<T, A: Allocator<T>>() -> A::AllocatedMemory {
-    A::AllocatedMemory::default()
-}
-
-/// Helper function to allocate memory or return a default value if the condition is false
-pub(crate) fn alloc_if<T, A: Allocator<T>>(
-    condition: bool,
-    alloc: &mut A,
-    len: usize,
-) -> A::AllocatedMemory {
-    if condition {
-        allocate(alloc, len)
-    } else {
-        alloc_default::<T, A>()
-    }
-}
-
-/// Helper function to allocate memory or return a default value when the size is 0.
-pub(crate) fn alloc_or_default<T, A: Allocator<T>>(
-    alloc: &mut A,
-    len: usize,
-) -> A::AllocatedMemory {
-    alloc_if(len > 0, alloc, len)
-}
-
-pub(crate) fn try_allocate<T, A: Allocator<T>>(alloc: &mut A, len: usize) -> Option<A::AllocatedMemory> {
-    let memory = alloc_or_default(alloc, len);
-    if memory.len() < len {
-        alloc.free_cell(memory);
-        return None;
-    }
-    Some(memory)
-}

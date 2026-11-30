@@ -341,7 +341,7 @@ fn test_custom_dict_for_multithreading() {
 #[test]
 fn test_attach_dictionary_exceeding_window() {
     use super::brotli::enc::StandardAlloc;
-    use super::brotli::{Allocator, Decompressor, SliceWrapperMut};
+    use super::brotli::{CheckedAllocator, Decompressor, SliceWrapperMut};
 
     let dict = &ALICE[..65536];
     let plaintext = &ALICE[65536..];
@@ -353,8 +353,9 @@ fn test_attach_dictionary_exceeding_window() {
     let mut br = UnlimitedBuffer::new(&[]);
     super::compress(&mut raw, &mut br, 4096, &params, dict, 1).unwrap();
 
-    let mut alloc = StandardAlloc::default();
-    let mut dict_mem = <StandardAlloc as Allocator<u8>>::alloc_cell(&mut alloc, dict.len());
+    let mut dict_mem = CheckedAllocator(StandardAlloc::default())
+        .try_alloc_cell::<u8>(dict.len())
+        .unwrap();
     dict_mem.slice_mut().clone_from_slice(dict);
     let mut decompressor = Decompressor::new(&br.data[..], 4096);
     assert!(decompressor.attach_dictionary(dict_mem));

@@ -1,4 +1,4 @@
-use alloc::{Allocator, SliceWrapper, SliceWrapperMut};
+use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
 use core;
 
 use super::histogram;

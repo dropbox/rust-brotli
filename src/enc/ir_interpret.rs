@@ -1,4 +1,4 @@
-use super::super::alloc::SliceWrapper;
+use crate::memory::SliceWrapper;
 use super::constants::{kSigned3BitContextLookup, kUTF8ContextLookup};
 use super::histogram::ContextType;
 use super::input_pair::InputReference;

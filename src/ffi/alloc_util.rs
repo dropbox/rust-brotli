@@ -1,4 +1,4 @@
-use alloc::{Allocator, SliceWrapper, SliceWrapperMut};
+use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
 
 use brotli_decompressor::ffi::alloc_util::SubclassableAllocator;
 
@@ -28,6 +28,8 @@ impl<T: Clone + Default> SliceWrapper<T> for SendableMemoryBlock<T> {
 }
 impl<T: Clone + Default> Allocator<T> for BrotliSubclassableAllocator {
     type AllocatedMemory = SendableMemoryBlock<T>;
+    // Forward the raw allocator trait contract and wrap the memory for sending.
+    #[allow(clippy::disallowed_methods)]
     fn alloc_cell(&mut self, s: usize) -> Self::AllocatedMemory {
         SendableMemoryBlock(self.0.alloc_cell(s))
     }

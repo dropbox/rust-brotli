@@ -1,14 +1,15 @@
-use alloc::{Allocator, SliceWrapper, SliceWrapperMut};
+use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
 use core::cmp::min;
 
-use {alloc, core};
+use core;
+use crate::memory as alloc;
 
 use super::bit_cost::BrotliPopulationCost;
 use super::histogram::{
     CostAccessors, HistogramAddHistogram, HistogramClear, HistogramSelfAddHistogram,
 };
 use super::util::FastLog2;
-use crate::enc::combined_alloc::{alloc_default, try_allocate};
+use crate::memory::{alloc_default, try_alloc_cell};
 
 #[derive(Clone, Copy)]
 pub struct HistogramPair {
@@ -336,7 +337,7 @@ fn try_histogram_reindex<
     length: usize,
 ) -> Option<usize> {
     static kInvalidIndex: u32 = u32::MAX;
-    let mut new_index = try_allocate::<u32, _>(alloc, length)?;
+    let mut new_index = try_alloc_cell::<u32, _>(alloc, length)?;
     let mut next_index: u32;
     for i in 0usize..length {
         new_index.slice_mut()[i] = kInvalidIndex;
@@ -348,7 +349,7 @@ fn try_histogram_reindex<
             next_index = next_index.wrapping_add(1);
         }
     }
-    let mut tmp = match try_allocate::<HistogramType, _>(alloc, next_index as usize) {
+    let mut tmp = match try_alloc_cell::<HistogramType, _>(alloc, next_index as usize) {
         Some(tmp) => tmp,
         None => {
             <Alloc as Allocator<u32>>::free_cell(alloc, new_index);
@@ -418,14 +419,14 @@ pub(crate) fn try_cluster_histograms<
     let mut clusters = alloc_default::<u32, Alloc>();
     let mut pairs = alloc_default::<HistogramPair, Alloc>();
     let num_clusters = (|| {
-        cluster_size = try_allocate::<u32, _>(alloc, in_size)?;
-        clusters = try_allocate::<u32, _>(alloc, in_size)?;
+        cluster_size = try_alloc_cell::<u32, _>(alloc, in_size)?;
+        clusters = try_alloc_cell::<u32, _>(alloc, in_size)?;
         let mut num_clusters: usize = 0usize;
         let max_input_histograms: usize = 64usize;
         let pairs_capacity: usize = max_input_histograms
             .wrapping_mul(max_input_histograms)
             .wrapping_div(2);
-        pairs = try_allocate::<HistogramPair, _>(alloc, pairs_capacity.wrapping_add(1))?;
+        pairs = try_alloc_cell::<HistogramPair, _>(alloc, pairs_capacity.wrapping_add(1))?;
         let mut i: usize;
         for i in 0usize..in_size {
             cluster_size.slice_mut()[i] = 1u32;
@@ -475,7 +476,7 @@ pub(crate) fn try_cluster_histograms<
                     while _new_size < max_num_pairs.wrapping_add(1) {
                         _new_size = _new_size.wrapping_mul(2);
                     }
-                    new_array = try_allocate::<HistogramPair, _>(alloc, _new_size)?;
+                    new_array = try_alloc_cell::<HistogramPair, _>(alloc, _new_size)?;
                     new_array.slice_mut()[..pairs_capacity]
                         .clone_from_slice(&pairs.slice()[..pairs_capacity]);
                     <Alloc as Allocator<HistogramPair>>::free_cell(

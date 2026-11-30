@@ -1,8 +1,8 @@
 use core;
 use core::cmp::{max, min};
 
-use super::super::alloc;
-use super::super::alloc::{Allocator, SliceWrapper, SliceWrapperMut};
+use crate::memory as alloc;
+use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
 use super::backward_references::BrotliEncoderParams;
 use super::bit_cost::{BitsEntropy, BrotliPopulationCost};
 use super::block_split::BlockSplit;
@@ -22,7 +22,7 @@ use super::histogram::{
     HistogramAddHistogram, HistogramAddItem, HistogramClear, HistogramCommand, HistogramDistance,
     HistogramLiteral,
 };
-use crate::enc::combined_alloc::{alloc_default, try_allocate};
+use crate::memory::{alloc_default, try_alloc_cell};
 use crate::enc::floatX;
 
 pub fn BrotliInitDistanceParams(params: &mut BrotliEncoderParams, npostfix: u32, ndirect: u32) {
@@ -258,7 +258,7 @@ pub(crate) fn try_build_meta_block<Alloc: BrotliAlloc>(
         if params.disable_literal_context_modeling == 0 {
             literal_context_multiplier = (1i32 << 6) as usize;
             literal_context_modes =
-                try_allocate::<ContextType, _>(alloc, mb.literal_split.num_types)?;
+                try_alloc_cell::<ContextType, _>(alloc, mb.literal_split.num_types)?;
             for item in literal_context_modes.slice_mut().iter_mut() {
                 *item = literal_context_mode;
             }
@@ -267,13 +267,13 @@ pub(crate) fn try_build_meta_block<Alloc: BrotliAlloc>(
             .literal_split
             .num_types
             .wrapping_mul(literal_context_multiplier);
-        literal_histograms = try_allocate::<HistogramLiteral, _>(alloc, literal_histograms_size)?;
+        literal_histograms = try_alloc_cell::<HistogramLiteral, _>(alloc, literal_histograms_size)?;
         let distance_histograms_size: usize = mb.distance_split.num_types << 2;
         distance_histograms =
-            try_allocate::<HistogramDistance, _>(alloc, distance_histograms_size)?;
+            try_alloc_cell::<HistogramDistance, _>(alloc, distance_histograms_size)?;
         mb.command_histograms_size = mb.command_split.num_types;
         mb.command_histograms =
-            try_allocate::<HistogramCommand, _>(alloc, mb.command_histograms_size)?;
+            try_alloc_cell::<HistogramCommand, _>(alloc, mb.command_histograms_size)?;
         BrotliBuildHistogramsWithContext(
             cmds,
             num_commands,
@@ -295,10 +295,10 @@ pub(crate) fn try_build_meta_block<Alloc: BrotliAlloc>(
             core::mem::take(&mut literal_context_modes),
         );
         mb.literal_context_map_size = mb.literal_split.num_types << 6;
-        mb.literal_context_map = try_allocate::<u32, _>(alloc, mb.literal_context_map_size)?;
+        mb.literal_context_map = try_alloc_cell::<u32, _>(alloc, mb.literal_context_map_size)?;
         mb.literal_histograms_size = mb.literal_context_map_size;
         mb.literal_histograms =
-            try_allocate::<HistogramLiteral, _>(alloc, mb.literal_histograms_size)?;
+            try_alloc_cell::<HistogramLiteral, _>(alloc, mb.literal_histograms_size)?;
         try_cluster_histograms(
             alloc,
             literal_histograms.slice(),
@@ -328,10 +328,10 @@ pub(crate) fn try_build_meta_block<Alloc: BrotliAlloc>(
             }
         }
         mb.distance_context_map_size = mb.distance_split.num_types << 2;
-        mb.distance_context_map = try_allocate::<u32, _>(alloc, mb.distance_context_map_size)?;
+        mb.distance_context_map = try_alloc_cell::<u32, _>(alloc, mb.distance_context_map_size)?;
         mb.distance_histograms_size = mb.distance_context_map_size;
         mb.distance_histograms =
-            try_allocate::<HistogramDistance, _>(alloc, mb.distance_histograms_size)?;
+            try_alloc_cell::<HistogramDistance, _>(alloc, mb.distance_histograms_size)?;
         try_cluster_histograms(
             alloc,
             distance_histograms.slice(),
@@ -465,7 +465,7 @@ fn InitBlockSplitter<
     split.try_reserve(alloc, max_num_blocks)?;
     split.num_blocks = max_num_blocks;
     *histograms_size = max_num_types;
-    let hlocal = try_allocate::<HistogramType, _>(alloc, *histograms_size)?;
+    let hlocal = try_alloc_cell::<HistogramType, _>(alloc, *histograms_size)?;
     <Alloc as Allocator<HistogramType>>::free_cell(
         alloc,
         core::mem::replace(&mut *histograms, hlocal),
@@ -510,7 +510,7 @@ fn InitContextBlockSplitter<
     split.try_reserve(alloc, max_num_blocks)?;
     split.num_blocks = max_num_blocks;
     *histograms_size = max_num_types.wrapping_mul(num_contexts);
-    *histograms = try_allocate::<HistogramLiteral, _>(alloc, *histograms_size)?;
+    *histograms = try_alloc_cell::<HistogramLiteral, _>(alloc, *histograms_size)?;
     //xself.histograms_ = *histograms;
     ClearHistograms(&mut histograms.slice_mut()[0..], num_contexts);
     xself.last_histogram_ix_[0] = 0;
@@ -660,7 +660,7 @@ fn ContextBlockSplitterFinishBlock<
         xself.block_size_ = 0usize;
     } else if xself.block_size_ > 0usize {
         let mut entropy = [0.0; BROTLI_MAX_STATIC_CONTEXTS];
-        let mut combined_histo = try_allocate::<HistogramLiteral, _>(m, 2 * num_contexts)?;
+        let mut combined_histo = try_alloc_cell::<HistogramLiteral, _>(m, 2 * num_contexts)?;
         let mut combined_entropy = [0.0; 2 * BROTLI_MAX_STATIC_CONTEXTS];
         let mut diff = [0.0; 2];
         for i in 0usize..num_contexts {
@@ -814,7 +814,7 @@ fn MapStaticContexts<
     mb: &mut MetaBlockSplit<Alloc>,
 ) -> Option<()> {
     mb.literal_context_map_size = mb.literal_split.num_types << 6;
-    let new_literal_context_map = try_allocate::<u32, _>(m32, mb.literal_context_map_size)?;
+    let new_literal_context_map = try_alloc_cell::<u32, _>(m32, mb.literal_context_map_size)?;
     <Alloc as Allocator<u32>>::free_cell(
         m32,
         core::mem::replace(&mut mb.literal_context_map, new_literal_context_map),

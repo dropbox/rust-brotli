@@ -7,7 +7,7 @@ mod harness {
         BrotliEncoderOperation, BrotliEncoderParameter, BrotliEncoderStateStruct,
     };
     use brotli::enc::{BrotliEncoderMaxCompressedSize, StandardAlloc};
-    use brotli::{Allocator, Decompressor, SliceWrapperMut};
+    use brotli::{CheckedAllocator, Decompressor, SliceWrapperMut};
     use std::io::Read;
 
     const MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -34,9 +34,9 @@ mod harness {
     }
 
     fn decompress_with_dict(compressed: &[u8], dictionary: &[u8]) -> Result<Vec<u8>, String> {
-        let mut alloc = StandardAlloc::default();
-        let mut dict_mem =
-            <StandardAlloc as Allocator<u8>>::alloc_cell(&mut alloc, dictionary.len());
+        let mut dict_mem = CheckedAllocator(StandardAlloc::default())
+            .try_alloc_cell::<u8>(dictionary.len())
+            .ok_or("failed to allocate the decompression dictionary")?;
         dict_mem.slice_mut().copy_from_slice(dictionary);
         let mut decoder = Decompressor::new_with_custom_dict(compressed, 4096, dict_mem);
         let mut plain = Vec::new();

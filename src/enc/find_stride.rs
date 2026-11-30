@@ -1,12 +1,12 @@
 use core::cmp::{max, min};
 use core::ops::{Index, IndexMut, Range};
 
-use super::super::alloc;
-use super::super::alloc::{SliceWrapper, SliceWrapperMut};
+use crate::memory as alloc;
+use crate::memory::{SliceWrapper, SliceWrapperMut};
 use super::input_pair::{InputPair, InputReference};
 use super::interface;
 use super::util::FastLog2;
-use crate::enc::combined_alloc::alloc_if;
+use crate::memory::{alloc_if, allocate};
 // float32 doesn't have enough resolution for blocks of data more than 3.5 megs
 pub type floatY = f64;
 // the cost of storing a particular population of data including the approx
@@ -42,7 +42,7 @@ impl<AllocU32: alloc::Allocator<u32>> EntropyBucketPopulation<AllocU32> {
         let size = 256 * 256;
         EntropyBucketPopulation::<AllocU32> {
             cached_bit_entropy: 0.0,
-            bucket_populations: m32.alloc_cell(size),
+            bucket_populations: allocate(m32, size),
         }
     }
     pub fn free(&mut self, m32: &mut AllocU32) {
@@ -308,63 +308,63 @@ impl<AllocU32: alloc::Allocator<u32>> EntropyPyramid<AllocU32> {
             pop: [
                 EntropyBucketPopulation::<AllocU32> {
                     cached_bit_entropy: 0.0,
-                    bucket_populations: m32.alloc_cell(size),
+                    bucket_populations: allocate(m32, size),
                 },
                 EntropyBucketPopulation::<AllocU32> {
                     cached_bit_entropy: 0.0,
-                    bucket_populations: m32.alloc_cell(size),
+                    bucket_populations: allocate(m32, size),
                 },
                 EntropyBucketPopulation::<AllocU32> {
                     cached_bit_entropy: 0.0,
-                    bucket_populations: m32.alloc_cell(size),
+                    bucket_populations: allocate(m32, size),
                 },
                 EntropyBucketPopulation::<AllocU32> {
                     cached_bit_entropy: 0.0,
-                    bucket_populations: m32.alloc_cell(size),
+                    bucket_populations: allocate(m32, size),
                 },
                 EntropyBucketPopulation::<AllocU32> {
                     cached_bit_entropy: 0.0,
-                    bucket_populations: m32.alloc_cell(size),
+                    bucket_populations: allocate(m32, size),
                 },
                 EntropyBucketPopulation::<AllocU32> {
                     cached_bit_entropy: 0.0,
-                    bucket_populations: m32.alloc_cell(size),
+                    bucket_populations: allocate(m32, size),
                 },
                 EntropyBucketPopulation::<AllocU32> {
                     cached_bit_entropy: 0.0,
-                    bucket_populations: m32.alloc_cell(size),
+                    bucket_populations: allocate(m32, size),
                 },
                 EntropyBucketPopulation::<AllocU32> {
                     cached_bit_entropy: 0.0,
-                    bucket_populations: m32.alloc_cell(size),
+                    bucket_populations: allocate(m32, size),
                 },
                 EntropyBucketPopulation::<AllocU32> {
                     cached_bit_entropy: 0.0,
-                    bucket_populations: m32.alloc_cell(size),
+                    bucket_populations: allocate(m32, size),
                 },
                 EntropyBucketPopulation::<AllocU32> {
                     cached_bit_entropy: 0.0,
-                    bucket_populations: m32.alloc_cell(size),
+                    bucket_populations: allocate(m32, size),
                 },
                 EntropyBucketPopulation::<AllocU32> {
                     cached_bit_entropy: 0.0,
-                    bucket_populations: m32.alloc_cell(size),
+                    bucket_populations: allocate(m32, size),
                 },
                 EntropyBucketPopulation::<AllocU32> {
                     cached_bit_entropy: 0.0,
-                    bucket_populations: m32.alloc_cell(size),
+                    bucket_populations: allocate(m32, size),
                 },
                 EntropyBucketPopulation::<AllocU32> {
                     cached_bit_entropy: 0.0,
-                    bucket_populations: m32.alloc_cell(size),
+                    bucket_populations: allocate(m32, size),
                 },
                 EntropyBucketPopulation::<AllocU32> {
                     cached_bit_entropy: 0.0,
-                    bucket_populations: m32.alloc_cell(size),
+                    bucket_populations: allocate(m32, size),
                 },
                 EntropyBucketPopulation::<AllocU32> {
                     cached_bit_entropy: 0.0,
-                    bucket_populations: m32.alloc_cell(size),
+                    bucket_populations: allocate(m32, size),
                 },
             ],
             stride: [0; NUM_NODES],

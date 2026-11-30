@@ -5,12 +5,13 @@ use core::cmp::{max, min};
 #[cfg(feature = "std")]
 use std::io::Write;
 
-use super::super::alloc::{Allocator, SliceWrapper, SliceWrapperMut};
+use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
 use super::super::dictionary::{
     kBrotliDictionary, kBrotliDictionaryOffsetsByLength, kBrotliDictionarySizeBitsByLength,
 };
 use super::super::transform::TransformDictionaryWord;
-use super::super::{alloc, core};
+use super::super::core;
+use crate::memory as alloc;
 use super::block_split::BlockSplit;
 use super::combined_alloc::BrotliAlloc;
 use super::command::{Command, GetCopyLengthCode, GetInsertLengthCode};
@@ -35,7 +36,7 @@ use super::static_dict::kNumDistanceCacheEntries;
 use super::util::floatX;
 use super::{find_stride, interface, prior_eval, stride_eval};
 use crate::enc::backward_references::BrotliEncoderParams;
-use crate::enc::combined_alloc::{alloc_default, allocate, try_allocate};
+use crate::memory::{alloc_default, allocate, try_alloc_cell};
 use crate::VERSION;
 
 pub struct PrefixCodeRange {
@@ -981,7 +982,7 @@ pub(crate) fn try_build_and_store_huffman_tree_fast<AllocHT: alloc::Allocator<Hu
     }
     {
         let max_tree_size = 2 * length as usize + 1;
-        let mut tree = try_allocate::<HuffmanTree, _>(m, max_tree_size)?;
+        let mut tree = try_alloc_cell::<HuffmanTree, _>(m, max_tree_size)?;
         let mut count_limit: u32;
         count_limit = 1u32;
         'break11: loop {
@@ -1820,7 +1821,7 @@ fn try_encode_context_map<AllocU32: alloc::Allocator<u32>>(
     if num_clusters == 1 {
         return Some(());
     }
-    let mut rle_symbols = try_allocate::<u32, _>(m, context_map_size)?;
+    let mut rle_symbols = try_alloc_cell::<u32, _>(m, context_map_size)?;
     MoveToFrontTransform(context_map, context_map_size, rle_symbols.slice_mut());
     RunLengthCodeZeros(
         context_map_size,
@@ -1891,8 +1892,8 @@ impl<Alloc: Allocator<u8> + Allocator<u16>> BlockEncoder<'_, Alloc> {
         storage: &mut [u8],
     ) -> Option<()> {
         let table_size: usize = histograms_size.wrapping_mul(self.histogram_length_);
-        self.depths_ = try_allocate::<u8, _>(m, table_size)?;
-        self.bits_ = try_allocate::<u16, _>(m, table_size)?;
+        self.depths_ = try_alloc_cell::<u8, _>(m, table_size)?;
+        self.bits_ = try_alloc_cell::<u16, _>(m, table_size)?;
         {
             for i in 0usize..histograms_size {
                 let ix: usize = i.wrapping_mul(self.histogram_length_);
@@ -2111,7 +2112,7 @@ where
         num_effective_distance_symbols = BROTLI_NUM_HISTOGRAM_DISTANCE_SYMBOLS;
     }
     StoreCompressedMetaBlockHeader(is_last, length, storage_ix, storage);
-    let mut tree = try_allocate::<HuffmanTree, _>(alloc, 2 * BROTLI_NUM_COMMAND_SYMBOLS + 1)?;
+    let mut tree = try_alloc_cell::<HuffmanTree, _>(alloc, 2 * BROTLI_NUM_COMMAND_SYMBOLS + 1)?;
     literal_enc = BlockEncoder::new(
         BROTLI_NUM_LITERAL_SYMBOLS,
         mb.literal_split.num_types,

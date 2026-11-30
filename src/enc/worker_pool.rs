@@ -1,6 +1,6 @@
 #![cfg(feature = "std")]
 
-use alloc::{Allocator, SliceWrapper};
+use crate::memory::{Allocator, SliceWrapper};
 use core::mem;
 use std;
 // in-place thread create
