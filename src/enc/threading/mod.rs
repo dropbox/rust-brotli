@@ -313,7 +313,8 @@ where
     <Alloc as Allocator<u32>>::AllocatedMemory: Send + Sync,
 {
     let input = if let InternalSendAlloc::A(ref mut alloc, ref _extra) = alloc_per_thread[0].0 {
-        try_copy_slice(alloc, input_slice).ok_or(BrotliEncoderThreadError::InsufficientOutputSpace)?
+        try_copy_slice(alloc, input_slice)
+            .ok_or(BrotliEncoderThreadError::InsufficientOutputSpace)?
     } else {
         alloc_default::<u8, Alloc>()
     };

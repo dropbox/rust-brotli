@@ -20,9 +20,6 @@ use core::ops;
 
 use brotli_decompressor::HuffmanCode;
 
-use crate::memory::{
-    bzero, AllocatedStackMemory, Allocator, SliceWrapper, SliceWrapperMut, StackAllocator,
-};
 pub use super::super::{BrotliDecompressStream, BrotliResult, BrotliState};
 use super::cluster::HistogramPair;
 use super::combined_alloc::CombiningAllocator;
@@ -34,6 +31,9 @@ use super::pdf::PDF;
 use super::{interface, s16, v8, StaticCommand, ZopfliNode};
 use crate::enc::encode::BrotliEncoderStateStruct;
 use crate::memory::CheckedAllocator;
+use crate::memory::{
+    bzero, AllocatedStackMemory, Allocator, SliceWrapper, SliceWrapperMut, StackAllocator,
+};
 
 declare_stack_allocator_struct!(MemPool, 128, stack);
 declare_stack_allocator_struct!(CallocatedFreelist4096, 128, calloc);
@@ -347,12 +347,12 @@ fn test_roundtrip_10x10y() {
 
 macro_rules! test_roundtrip_file {
     ($filedata : expr, $bufsize: expr, $quality: expr, $lgwin: expr, $magic: expr, $in_buf:expr, $out_buf:expr) => {{
-        let stack_u8_buffer = unsafe {
-            define_allocator_memory_pool!(4096, u8, [0; 18 * 1024 * 1024], calloc)
-        };
-        let mut stack_u8_allocator = CheckedAllocator(
-            CallocatedFreelist4096::<u8>::new_allocator(stack_u8_buffer.data, bzero),
-        );
+        let stack_u8_buffer =
+            unsafe { define_allocator_memory_pool!(4096, u8, [0; 18 * 1024 * 1024], calloc) };
+        let mut stack_u8_allocator = CheckedAllocator(CallocatedFreelist4096::<u8>::new_allocator(
+            stack_u8_buffer.data,
+            bzero,
+        ));
 
         let mut compressed = stack_u8_allocator.try_alloc_cell($bufsize).unwrap();
         let inp = $filedata;

@@ -5,8 +5,6 @@ mod test;
 
 use core::cmp::{max, min};
 
-use crate::memory as alloc;
-use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
 use super::command::{BrotliDistanceParams, Command, ComputeDistanceCode};
 use super::dictionary_hash::kStaticDictionaryHash;
 use super::hash_to_binary_tree::{H10Buckets, H10DefaultParams, ZopfliNode, H10};
@@ -15,7 +13,9 @@ use super::static_dict::{
     BROTLI_UNALIGNED_LOAD32, BROTLI_UNALIGNED_LOAD64,
 };
 use super::util::{floatX, Log2FloorNonZero};
+use crate::memory as alloc;
 use crate::memory::try_alloc_cell;
+use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
 
 pub static kInvalidMatch: u32 = 0x0fff_ffff;
 static kCutoffTransformsCount: u32 = 10;
@@ -391,8 +391,7 @@ impl<T: SliceWrapperMut<u32> + SliceWrapper<u32> + BasicHashComputer> AnyHasher 
                     &data[cur_ix_masked..],
                     max_length,
                 );
-                let len =
-                    fix_unbroken_len(unbroken_len, prev_ix, cur_ix_masked, ring_buffer_break);
+                let len = fix_unbroken_len(unbroken_len, prev_ix, cur_ix_masked, ring_buffer_break);
                 if len >= 4 {
                     best_score = BackwardReferenceScoreUsingLastDistance(len, opts);
                     best_len = len;
@@ -449,8 +448,7 @@ impl<T: SliceWrapperMut<u32> + SliceWrapper<u32> + BasicHashComputer> AnyHasher 
                     max_length,
                 );
 
-                let len =
-                    fix_unbroken_len(unbroken_len, prev_ix, cur_ix_masked, ring_buffer_break);
+                let len = fix_unbroken_len(unbroken_len, prev_ix, cur_ix_masked, ring_buffer_break);
                 if len >= 4 {
                     let score: u64 = BackwardReferenceScore(len, backward, opts);
                     if best_score < score {
@@ -780,8 +778,7 @@ impl<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>> AnyHasher for H9<Allo
             {
                 let unbroken_len: usize =
                     FindMatchLengthWithLimit(&data[prev_ix..], &data[cur_ix_masked..], max_length);
-                let len =
-                    fix_unbroken_len(unbroken_len, prev_ix, cur_ix_masked, ring_buffer_break);
+                let len = fix_unbroken_len(unbroken_len, prev_ix, cur_ix_masked, ring_buffer_break);
                 if len >= 3 || (len == 2 && i < 2) {
                     let score = BackwardReferenceScoreUsingLastDistanceH9(len, i, self.h9_opts);
                     if best_score < score {
@@ -833,12 +830,8 @@ impl<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>> AnyHasher for H9<Allo
                         data.split_at(cur_ix_masked).1,
                         max_length,
                     );
-                    let len = fix_unbroken_len(
-                        unbroken_len,
-                        prev_ix,
-                        cur_ix_masked,
-                        ring_buffer_break,
-                    );
+                    let len =
+                        fix_unbroken_len(unbroken_len, prev_ix, cur_ix_masked, ring_buffer_break);
                     if len >= 4 {
                         /* Comparing for >= 3 does not change the semantics, but just saves
                         for a few unnecessary binary logarithms in backward reference
@@ -1767,8 +1760,7 @@ impl<
                 }
                 let prev_data = data.split_at(prev_ix).1;
                 let unbroken_len = FindMatchLengthWithLimitMin4(prev_data, cur_data, max_length);
-                let len =
-                    fix_unbroken_len(unbroken_len, prev_ix, cur_ix_masked, ring_buffer_break);
+                let len = fix_unbroken_len(unbroken_len, prev_ix, cur_ix_masked, ring_buffer_break);
                 if len >= 4 {
                     let score: u64 = BackwardReferenceScore(len, backward, opts);
                     if best_score < score {

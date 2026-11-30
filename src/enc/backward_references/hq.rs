@@ -10,7 +10,6 @@ use super::{
     fix_unbroken_len, kDistanceCacheIndex, kDistanceCacheOffset, kInvalidMatch, AnyHasher,
     BrotliEncoderParams,
 };
-use crate::memory::try_alloc_cell;
 use crate::enc::command::{
     combine_length_codes, BrotliDistanceParams, Command, GetCopyLengthCode, GetInsertLengthCode,
     PrefixEncodeCopyDistance,
@@ -22,6 +21,7 @@ use crate::enc::static_dict::{
     BrotliDictionary, BrotliFindAllStaticDictionaryMatches, FindMatchLengthWithLimit,
 };
 use crate::enc::util::{floatX, FastLog2, FastLog2f64};
+use crate::memory::try_alloc_cell;
 
 const BROTLI_WINDOW_GAP: usize = 16;
 const BROTLI_MAX_STATIC_DICTIONARY_MATCH_LEN: usize = 37;

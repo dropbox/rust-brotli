@@ -6,7 +6,6 @@ use core::cmp::min;
 // the hoops that BuildAndStoreCommandPrefixCode goes through are subtly different in order
 // (eg memcpy x+24, y instead of +24, y+40
 // pretty much assume compress_fragment_two_pass is a trap! except for store_meta_block_header
-use crate::memory as alloc;
 use super::backward_references::kHashMul32;
 use super::brotli_bit_stream::{try_build_and_store_huffman_tree_fast, BrotliStoreHuffmanTree};
 use super::compress_fragment_two_pass::{memcpy, BrotliWriteBits};
@@ -19,6 +18,7 @@ use super::static_dict::{
 use super::util::{FastLog2, Log2FloorNonZero};
 use crate::enc::compress_fragment_two_pass::store_meta_block_header;
 use crate::enc::floatX;
+use crate::memory as alloc;
 
 //static kHashMul32: u32 = 0x1e35a7bdu32;
 

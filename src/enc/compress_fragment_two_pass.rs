@@ -1,7 +1,6 @@
 use core;
 use core::cmp::min;
 
-use crate::memory as alloc;
 use super::backward_references::kHashMul32;
 use super::bit_cost::BitsEntropy;
 use super::brotli_bit_stream::{try_build_and_store_huffman_tree_fast, BrotliStoreHuffmanTree};
@@ -13,6 +12,7 @@ use super::static_dict::{
     BROTLI_UNALIGNED_STORE64,
 };
 use super::util::{floatX, Log2FloorNonZero};
+use crate::memory as alloc;
 static kCompressFragmentTwoPassBlockSize: usize = (1i32 << 17) as usize;
 
 // returns number of commands inserted

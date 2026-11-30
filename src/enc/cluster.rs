@@ -1,8 +1,8 @@
 use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
 use core::cmp::min;
 
-use core;
 use crate::memory as alloc;
+use core;
 
 use super::bit_cost::BrotliPopulationCost;
 use super::histogram::{

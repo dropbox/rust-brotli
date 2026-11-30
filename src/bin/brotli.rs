@@ -258,8 +258,10 @@ where
     let u32_buffer = unsafe { define_allocator_memory_pool!(4, u32, [0; 16384], calloc) };
     let hc_buffer =
         unsafe { define_allocator_memory_pool!(4, HuffmanCode, [0; 1024 * 1024 * 16], calloc) };
-    let mut alloc_u8 =
-        CheckedAllocator(CallocAllocatedFreelist::<u8>::new_allocator(u8_buffer.data, bzero));
+    let mut alloc_u8 = CheckedAllocator(CallocAllocatedFreelist::<u8>::new_allocator(
+        u8_buffer.data,
+        bzero,
+    ));
     let alloc_u32 = CallocAllocatedFreelist::<u32>::new_allocator(u32_buffer.data, bzero);
     let alloc_hc = CallocAllocatedFreelist::<HuffmanCode>::new_allocator(hc_buffer.data, bzero);
     let ret = unsafe { prctl(PR_SET_SECCOMP, SECCOMP_MODE_STRICT) };

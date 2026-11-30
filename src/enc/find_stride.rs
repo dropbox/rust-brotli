@@ -1,12 +1,12 @@
 use core::cmp::{max, min};
 use core::ops::{Index, IndexMut, Range};
 
-use crate::memory as alloc;
-use crate::memory::{SliceWrapper, SliceWrapperMut};
 use super::input_pair::{InputPair, InputReference};
 use super::interface;
 use super::util::FastLog2;
+use crate::memory as alloc;
 use crate::memory::{alloc_if, allocate};
+use crate::memory::{SliceWrapper, SliceWrapperMut};
 // float32 doesn't have enough resolution for blocks of data more than 3.5 megs
 pub type floatY = f64;
 // the cost of storing a particular population of data including the approx

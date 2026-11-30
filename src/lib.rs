@@ -26,7 +26,8 @@ pub mod ffi;
 pub mod memory;
 
 pub use memory::{
-    AllocatedStackMemory, Allocator, CheckedAllocator, SliceWrapper, SliceWrapperMut, StackAllocator,
+    AllocatedStackMemory, Allocator, CheckedAllocator, SliceWrapper, SliceWrapperMut,
+    StackAllocator,
 };
 
 #[cfg(feature = "std")]

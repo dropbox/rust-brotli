@@ -3,8 +3,6 @@ use core::cmp::{max, min};
 #[cfg(feature = "simd")]
 use core::simd::prelude::{SimdFloat, SimdPartialOrd};
 
-use crate::memory as alloc;
-use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
 use super::backward_references::BrotliEncoderParams;
 use super::bit_cost::BrotliPopulationCost;
 use super::block_split::BlockSplit;
@@ -16,8 +14,10 @@ use super::histogram::{
 };
 use super::util::FastLog2;
 use super::vectorization::{sum8i, v256, v256i, Mem256f};
-use crate::memory::{alloc_default, try_alloc_cell};
 use crate::enc::floatX;
+use crate::memory as alloc;
+use crate::memory::{alloc_default, try_alloc_cell};
+use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
 
 static kMaxLiteralHistograms: usize = 100usize;
 
@@ -566,7 +566,8 @@ where
             num_clusters.wrapping_div(2).wrapping_mul(num_clusters),
         );
         if pairs_capacity < max_num_pairs.wrapping_add(1) {
-            let new_cell = try_alloc_cell::<HistogramPair, _>(alloc, max_num_pairs.wrapping_add(1))?;
+            let new_cell =
+                try_alloc_cell::<HistogramPair, _>(alloc, max_num_pairs.wrapping_add(1))?;
             <Alloc as Allocator<HistogramPair>>::free_cell(
                 alloc,
                 core::mem::replace(&mut pairs, new_cell),
