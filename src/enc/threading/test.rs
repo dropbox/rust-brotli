@@ -105,6 +105,38 @@ impl<T: Clone + Default + 'static> Allocator<T> for ShortAllocator {
 
 impl BrotliAlloc for ShortAllocator {}
 
+#[test]
+fn compress_part_rejects_short_encoder_storage() {
+    for quality in [1, 11] {
+        let input = (
+            TestSlice(&[b'a'; 1024]),
+            BrotliEncoderParams {
+                quality,
+                ..Default::default()
+            },
+        );
+        // The output buffer comes first, followed by the quality 1 literal
+        // buffer or the quality 11 ring buffer, then the encoder's storage.
+        let result = compress_part(
+            UnionHasher::Uninit,
+            0,
+            1,
+            &input,
+            ShortAllocator::new::<u8>(3),
+        );
+        assert!(
+            matches!(
+                result.compressed,
+                Err(BrotliEncoderThreadError::InsufficientOutputSpace)
+            ),
+            "quality {}",
+            quality
+        );
+        assert_eq!(result.alloc.matching_allocations, 3);
+        assert_eq!(result.alloc.live_allocations, 0);
+    }
+}
+
 fn assert_h10_allocation_failure(
     num_threads: usize,
     favor_cpu_efficiency: bool,

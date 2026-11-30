@@ -36,7 +36,7 @@ use super::metablock::{
 pub use super::parameters::BrotliEncoderParameter;
 use super::static_dict::{kNumDistanceCacheEntries, BrotliGetDictionary};
 use super::util::{floatX, Log2FloorNonZero};
-use crate::enc::combined_alloc::{alloc_default, allocate};
+use crate::enc::combined_alloc::{alloc_default, allocate, try_allocate};
 use crate::enc::input_pair::InputReferenceMut;
 use crate::enc::utf8_util::is_mostly_utf8;
 
@@ -1632,12 +1632,20 @@ fn WrapPosition(position: u64) -> u32 {
 }
 
 impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
-    fn get_brotli_storage(&mut self, size: usize) {
+    fn ensure_brotli_storage(&mut self, size: usize) -> bool {
         if self.storage_size_ < size {
             <Alloc as Allocator<u8>>::free_cell(&mut self.m8, core::mem::take(&mut self.storage_));
-            self.storage_ = allocate::<u8, _>(&mut self.m8, size);
+            self.storage_size_ = 0;
+            self.storage_ = match try_allocate::<u8, _>(&mut self.m8, size) {
+                Some(storage) => storage,
+                None => {
+                    self.allocation_failed = true;
+                    return false;
+                }
+            };
             self.storage_size_ = size;
         }
+        true
     }
 }
 
@@ -2254,7 +2262,10 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
                 bytes as usize,
                 self.input_pos_.wrapping_sub(self.last_flush_pos_) as usize,
             );
-            self.get_brotli_storage((2usize).wrapping_mul(meta_size).wrapping_add(503 + 24));
+            let storage_size = (2usize).wrapping_mul(meta_size).wrapping_add(503 + 24);
+            if !self.ensure_brotli_storage(storage_size) {
+                return false;
+            }
         }
         {
             self.storage_.slice_mut()[0] = self.last_bytes_ as u8;
@@ -2759,7 +2770,7 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
                 literal_buf = allocate::<u8, _>(&mut self.m8, buf_size);
             }
         }
-        loop {
+        let success = loop {
             if self.inject_flush_or_push_output(
                 available_out,
                 next_out_array,
@@ -2795,7 +2806,9 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
                     storage = &mut next_out_array[*next_out_offset..]; //GetNextOut!(s);
                 } else {
                     inplace = 0i32;
-                    self.get_brotli_storage(max_out_size);
+                    if !self.ensure_brotli_storage(max_out_size) {
+                        break false;
+                    }
                     storage = self.storage_.slice_mut();
                 }
                 storage[0] = self.last_bytes_ as u8;
@@ -2859,10 +2872,8 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
                     continue;
                 }
             }
-            {
-                break;
-            }
-        }
+            break true;
+        };
         if command_buf.slice().len() == kCompressFragmentTwoPassBlockSize
             && self.command_buf_.slice().is_empty()
         {
@@ -2874,7 +2885,7 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
             <Alloc as Allocator<u8>>::free_cell(&mut self.m8, literal_buf);
         }
         self.check_flush_complete();
-        true
+        success
     }
 
     fn remaining_input_block_size(&mut self) -> usize {
