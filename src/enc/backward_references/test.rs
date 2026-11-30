@@ -7,7 +7,7 @@ use super::{
     AdvHasher, AnyHasher, BrotliHasherParams, CloneWithAlloc, H5Sub, H9Opts, HQ7Sub, Struct1,
 };
 use crate::enc::SliceWrapper;
-use crate::memory::allocate;
+use crate::memory::try_alloc_cell;
 
 static RANDOM_THEN_UNICODE: &[u8] = include_bytes!("../../../testdata/random_then_unicode"); //&[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55];
 
@@ -25,8 +25,9 @@ fn test_bulk_store_range() {
     let block_size = 1u64 << params_hasher.block_bits;
     let bucket_size = 1u64 << params_hasher.bucket_bits;
     let mut alloc = StandardAlloc::default();
-    let mut buckets = allocate::<u32, _>(&mut alloc, (bucket_size * block_size) as usize);
-    let mut num = allocate::<u16, _>(&mut alloc, bucket_size as usize);
+    let mut buckets =
+        try_alloc_cell::<u32, _>(&mut alloc, (bucket_size * block_size) as usize).unwrap();
+    let mut num = try_alloc_cell::<u16, _>(&mut alloc, bucket_size as usize).unwrap();
 
     let mut hasher_a = AdvHasher::<H5Sub, StandardAlloc> {
         buckets,
@@ -45,8 +46,8 @@ fn test_bulk_store_range() {
             block_mask_: block_size.wrapping_sub(1) as u32,
         },
     };
-    buckets = allocate::<u32, _>(&mut alloc, (bucket_size * block_size) as usize);
-    num = allocate::<u16, _>(&mut alloc, bucket_size as usize);
+    buckets = try_alloc_cell::<u32, _>(&mut alloc, (bucket_size * block_size) as usize).unwrap();
+    num = try_alloc_cell::<u16, _>(&mut alloc, bucket_size as usize).unwrap();
     let mut hasher_b = hasher_a.clone_with_alloc(&mut alloc);
     assert!(hasher_a == hasher_b);
     let mut hasher_e = hasher_a.clone_with_alloc(&mut alloc);
@@ -125,8 +126,9 @@ fn test_bulk_store_range_off_spec() {
     let block_size = 1u64 << params_hasher.block_bits;
     let bucket_size = 1u64 << params_hasher.bucket_bits;
     let mut alloc = StandardAlloc::default();
-    let mut buckets = allocate::<u32, _>(&mut alloc, (bucket_size * block_size) as usize);
-    let mut num = allocate::<u16, _>(&mut alloc, bucket_size as usize);
+    let mut buckets =
+        try_alloc_cell::<u32, _>(&mut alloc, (bucket_size * block_size) as usize).unwrap();
+    let mut num = try_alloc_cell::<u16, _>(&mut alloc, bucket_size as usize).unwrap();
 
     let mut hasher_a = AdvHasher::<H5Sub, StandardAlloc> {
         buckets,
@@ -145,8 +147,8 @@ fn test_bulk_store_range_off_spec() {
             block_mask_: block_size.wrapping_sub(1) as u32,
         },
     };
-    buckets = allocate::<u32, _>(&mut alloc, (bucket_size * block_size) as usize);
-    num = allocate::<u16, _>(&mut alloc, bucket_size as usize);
+    buckets = try_alloc_cell::<u32, _>(&mut alloc, (bucket_size * block_size) as usize).unwrap();
+    num = try_alloc_cell::<u16, _>(&mut alloc, bucket_size as usize).unwrap();
     let mut hasher_b = hasher_a.clone_with_alloc(&mut alloc);
     assert!(hasher_a == hasher_b);
     let mut hasher_c = AdvHasher::<HQ7Sub, StandardAlloc> {
@@ -207,8 +209,9 @@ fn test_bulk_store_range_pow2() {
     let block_size = 1u64 << params_hasher.block_bits;
     let bucket_size = 1u64 << params_hasher.bucket_bits;
     let mut alloc = StandardAlloc::default();
-    let mut buckets = allocate::<u32, _>(&mut alloc, (bucket_size * block_size) as usize);
-    let mut num = allocate::<u16, _>(&mut alloc, bucket_size as usize);
+    let mut buckets =
+        try_alloc_cell::<u32, _>(&mut alloc, (bucket_size * block_size) as usize).unwrap();
+    let mut num = try_alloc_cell::<u16, _>(&mut alloc, bucket_size as usize).unwrap();
 
     let mut hasher_a = AdvHasher::<H5Sub, StandardAlloc> {
         buckets,
@@ -227,8 +230,8 @@ fn test_bulk_store_range_pow2() {
             block_mask_: block_size.wrapping_sub(1) as u32,
         },
     };
-    buckets = allocate::<u32, _>(&mut alloc, (bucket_size * block_size) as usize);
-    num = allocate::<u16, _>(&mut alloc, bucket_size as usize);
+    buckets = try_alloc_cell::<u32, _>(&mut alloc, (bucket_size * block_size) as usize).unwrap();
+    num = try_alloc_cell::<u16, _>(&mut alloc, bucket_size as usize).unwrap();
     let mut hasher_b = hasher_a.clone_with_alloc(&mut alloc);
     assert!(hasher_a == hasher_b);
     let mut hasher_e = hasher_a.clone_with_alloc(&mut alloc);

@@ -74,10 +74,6 @@ pub(crate) fn alloc_default<T, A: Allocator<T>>() -> A::AllocatedMemory {
     A::AllocatedMemory::default()
 }
 
-pub(crate) fn allocate<T, A: Allocator<T>>(alloc: &mut A, len: usize) -> A::AllocatedMemory {
-    try_alloc_cell(alloc, len).expect("failed to allocate Brotli buffer")
-}
-
 #[cfg(test)]
 mod tests {
     use super::{AllocatedStackMemory, Allocator, CheckedAllocator, SliceWrapper};
