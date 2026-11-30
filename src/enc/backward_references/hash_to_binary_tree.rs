@@ -170,7 +170,14 @@ pub(crate) fn try_initialize_h10<AllocU32: Allocator<u32>>(
     }
     let window_mask = (1 << params.lgwin) - 1;
     let invalid_pos = 0u32.wrapping_sub(window_mask);
-    let buckets = H10Buckets::try_new(m32, invalid_pos)?;
+    let mut buckets = H10Buckets::try_new(m32, invalid_pos)?;
+    let forest_len = num_nodes * 2;
+    let forest = allocate(m32, forest_len);
+    if forest.slice().len() < forest_len {
+        m32.free_cell(forest);
+        buckets.free(m32);
+        return None;
+    }
     Some(H10 {
         common: Struct1 {
             params: params.hasher,
@@ -182,7 +189,7 @@ pub(crate) fn try_initialize_h10<AllocU32: Allocator<u32>>(
         window_mask_: window_mask as usize,
         invalid_pos_: invalid_pos,
         buckets_: buckets,
-        forest: allocate(m32, num_nodes * 2),
+        forest,
         ringbuffer_break,
     })
 }
@@ -216,6 +223,10 @@ where
             _params: core::marker::PhantomData::<Params>,
             ringbuffer_break: self.ringbuffer_break,
         };
+        if ret.forest.slice().len() != self.forest.slice().len() {
+            ret.free(m);
+            return None;
+        }
         ret.forest.slice_mut().clone_from_slice(self.forest.slice());
         Some(ret)
     }

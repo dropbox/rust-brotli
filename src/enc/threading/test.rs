@@ -61,19 +61,31 @@ fn compress_part_rejects_missing_output_buffer() {
     assert_eq!(result.alloc.allocations, 1);
 }
 
-struct ShortHasherAllocator {
+struct ShortAllocator {
+    allocation_type: core::any::TypeId,
     fail_at: usize,
-    u32_allocations: usize,
+    matching_allocations: usize,
     live_allocations: usize,
 }
 
-impl<T: Clone + Default + 'static> Allocator<T> for ShortHasherAllocator {
+impl ShortAllocator {
+    fn new<T: 'static>(fail_at: usize) -> Self {
+        Self {
+            allocation_type: core::any::TypeId::of::<T>(),
+            fail_at,
+            matching_allocations: 0,
+            live_allocations: 0,
+        }
+    }
+}
+
+impl<T: Clone + Default + 'static> Allocator<T> for ShortAllocator {
     type AllocatedMemory = <StandardAlloc as Allocator<T>>::AllocatedMemory;
 
     fn alloc_cell(&mut self, mut len: usize) -> Self::AllocatedMemory {
-        if len != 0 && core::any::TypeId::of::<T>() == core::any::TypeId::of::<u32>() {
-            self.u32_allocations += 1;
-            if self.u32_allocations == self.fail_at {
+        if len != 0 && core::any::TypeId::of::<T>() == self.allocation_type {
+            self.matching_allocations += 1;
+            if self.matching_allocations == self.fail_at {
                 len -= 1;
             }
         }
@@ -91,7 +103,7 @@ impl<T: Clone + Default + 'static> Allocator<T> for ShortHasherAllocator {
     }
 }
 
-impl BrotliAlloc for ShortHasherAllocator {}
+impl BrotliAlloc for ShortAllocator {}
 
 fn assert_h10_allocation_failure(
     num_threads: usize,
@@ -108,22 +120,14 @@ fn assert_h10_allocation_failure(
     let mut allocators: std::vec::Vec<_> = (0..num_threads)
         .map(|worker| {
             SendAlloc::new(
-                ShortHasherAllocator {
-                    fail_at: if worker == failing_worker { fail_at } else { 0 },
-                    u32_allocations: 0,
-                    live_allocations: 0,
-                },
+                ShortAllocator::new::<u32>(if worker == failing_worker { fail_at } else { 0 }),
                 UnionHasher::Uninit,
             )
         })
         .collect();
 
-    let result = crate::enc::compress_multi_no_threadpool(
-        &params,
-        &mut input,
-        &mut output,
-        &mut allocators,
-    );
+    let result =
+        crate::enc::compress_multi_no_threadpool(&params, &mut input, &mut output, &mut allocators);
     assert!(matches!(
         result,
         Err(BrotliEncoderThreadError::InsufficientOutputSpace)
@@ -143,6 +147,129 @@ fn compress_multi_rejects_short_h10_bucket_allocations() {
     if cfg!(debug_assertions) {
         assert_h10_allocation_failure(2, true, 1, 3); // Debug dictionary rebuild.
     }
+}
+
+#[test]
+fn compress_multi_rejects_short_h10_forest_allocations() {
+    assert_h10_allocation_failure(2, false, 0, 2); // First worker, no dictionary.
+    assert_h10_allocation_failure(2, false, 1, 2); // Dictionary setup in the last worker.
+    assert_h10_allocation_failure(2, true, 1, 2); // Shared dictionary precomputation.
+    assert_h10_allocation_failure(3, true, 1, 2); // Clone for a spawned worker.
+    if cfg!(debug_assertions) {
+        assert_h10_allocation_failure(2, true, 1, 4); // Debug dictionary rebuild.
+    }
+}
+
+#[test]
+fn compress_multi_propagates_zopfli_allocation_failure() {
+    use crate::enc::hash_to_binary_tree::ZopfliNode;
+
+    static INPUT: &[u8] = &[b'a'; 1024];
+    for quality in [10, 11] {
+        let params = BrotliEncoderParams {
+            quality,
+            lgwin: 10,
+            ..Default::default()
+        };
+        let mut input = Owned::new(TestSlice(INPUT));
+        let mut allocators = [
+            SendAlloc::new(ShortAllocator::new::<ZopfliNode>(0), UnionHasher::Uninit),
+            SendAlloc::new(ShortAllocator::new::<ZopfliNode>(1), UnionHasher::Uninit),
+        ];
+        let result = crate::enc::compress_multi_no_threadpool(
+            &params,
+            &mut input,
+            &mut [], // The first worker also runs out of caller-provided output space.
+            &mut allocators,
+        );
+        assert!(matches!(
+            result,
+            Err(BrotliEncoderThreadError::InsufficientOutputSpace)
+        ));
+        assert_eq!(input.view().slice(), INPUT);
+        for allocator in &mut allocators {
+            assert_eq!(allocator.unwrap_view_mut().0.live_allocations, 0);
+        }
+    }
+}
+
+#[test]
+fn one_shot_compression_propagates_allocation_failure() {
+    use crate::enc::backward_references::BrotliEncoderMode;
+    use crate::enc::encode::encoder_compress;
+    use crate::enc::hash_to_binary_tree::ZopfliNode;
+
+    let input = [b'a'; 1024];
+    let mut output = [0; 4096];
+    let mut output_len = output.len();
+    let mut alloc = ShortAllocator::new::<ZopfliNode>(1);
+    assert!(!encoder_compress(
+        ShortAllocator::new::<ZopfliNode>(0),
+        &mut alloc,
+        11,
+        10,
+        BrotliEncoderMode::BROTLI_MODE_GENERIC,
+        input.len(),
+        &input,
+        &mut output_len,
+        &mut output,
+        &mut |_, _, _, _| (),
+    ));
+    assert_eq!(output_len, 0);
+    assert_eq!(alloc.live_allocations, 0);
+}
+
+#[test]
+fn std_io_propagates_out_of_memory() {
+    use crate::enc::hash_to_binary_tree::ZopfliNode;
+    use crate::enc::reader::CompressorReaderCustomAlloc;
+    use crate::enc::writer::CompressorWriterCustomAlloc;
+    use std::io::{ErrorKind, Read, Write};
+    use std::vec::Vec;
+
+    let input = [b'a'; 1024];
+    let params = BrotliEncoderParams {
+        quality: 11,
+        lgwin: 10,
+        ..Default::default()
+    };
+    let mut output = Vec::new();
+    let error = crate::BrotliCompressCustomAlloc(
+        &mut &input[..],
+        &mut output,
+        &mut [0; 1024],
+        &mut [0; 1024],
+        &params,
+        ShortAllocator::new::<ZopfliNode>(1),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::OutOfMemory);
+    assert!(output.is_empty());
+
+    let mut reader = CompressorReaderCustomAlloc::new(
+        &input[..],
+        StandardAlloc::default().alloc_cell(1024),
+        ShortAllocator::new::<ZopfliNode>(1),
+        11,
+        10,
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            reader.read(&mut [0; 1024]).unwrap_err().kind(),
+            ErrorKind::OutOfMemory
+        );
+    }
+
+    let mut writer = CompressorWriterCustomAlloc::new(
+        Vec::new(),
+        StandardAlloc::default().alloc_cell(1024),
+        ShortAllocator::new::<ZopfliNode>(1),
+        11,
+        10,
+    );
+    writer.write_all(&input).unwrap();
+    assert_eq!(writer.flush().unwrap_err().kind(), ErrorKind::OutOfMemory);
+    assert_eq!(writer.finish().unwrap_err().kind(), ErrorKind::OutOfMemory);
 }
 
 struct CountingJoinable {

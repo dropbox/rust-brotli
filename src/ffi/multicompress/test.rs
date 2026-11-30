@@ -410,3 +410,45 @@ fn test_compress_multi_one_thread_frees_encoder_state() {
     assert_ne!(encoded_size, 0);
     assert_eq!(live.0, 0);
 }
+
+#[test]
+fn test_compress_multi_reports_zopfli_allocation_failure() {
+    const INPUT_LEN: usize = 1024;
+
+    extern "C" fn fail_zopfli_alloc(opaque: *mut c_void, size: usize) -> *mut c_void {
+        use crate::enc::hash_to_binary_tree::ZopfliNode;
+        if size == (INPUT_LEN + 1) * core::mem::size_of::<ZopfliNode>() {
+            return core::ptr::null_mut();
+        }
+        tracking_alloc(opaque, size)
+    }
+
+    let input = [b'a'; INPUT_LEN];
+    let params = [
+        BrotliEncoderParameter::BROTLI_PARAM_QUALITY,
+        BrotliEncoderParameter::BROTLI_PARAM_LGWIN,
+    ];
+    let values = [11, 10];
+    let mut encoded = [0; 2048];
+    let mut encoded_size = encoded.len();
+    let mut live = LiveBlocks(0);
+    let mut opaque = &mut live as *mut LiveBlocks as *mut c_void;
+    let result = unsafe {
+        BrotliEncoderCompressMulti(
+            params.len(),
+            params.as_ptr(),
+            values.as_ptr(),
+            input.len(),
+            input.as_ptr(),
+            &mut encoded_size,
+            encoded.as_mut_ptr(),
+            1,
+            Some(fail_zopfli_alloc),
+            Some(tracking_free),
+            &mut opaque,
+        )
+    };
+    assert_eq!(result, 0);
+    assert_eq!(encoded_size, 0);
+    assert_eq!(live.0, 0);
+}

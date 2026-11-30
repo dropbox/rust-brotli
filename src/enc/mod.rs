@@ -177,7 +177,7 @@ where
                             _cmds: &mut [interface::StaticCommand],
                             _mb: interface::InputPair,
                             _m: &mut Alloc| ();
-    BrotliCompressCustomIo(
+    compress_custom_io(
         &mut IoReaderWrapper::<InputType>(r),
         &mut IoWriterWrapper::<OutputType>(w),
         input_buffer,
@@ -185,7 +185,9 @@ where
         params,
         alloc,
         &mut nop_callback,
+        &[],
         Error::new(ErrorKind::UnexpectedEof, "Unexpected EOF"),
+        Some(ErrorKind::OutOfMemory.into()),
     )
 }
 
@@ -252,12 +254,57 @@ where
     InputType: CustomRead<ErrType>,
     OutputType: CustomWrite<ErrType>,
 {
+    compress_custom_io(
+        r,
+        w,
+        input_buffer,
+        output_buffer,
+        params,
+        alloc,
+        metablock_callback,
+        dict,
+        unexpected_eof_error_constant,
+        None,
+    )
+}
+
+fn compress_custom_io<
+    ErrType,
+    InputType,
+    OutputType,
+    Alloc: BrotliAlloc,
+    MetablockCallback: FnMut(
+        &mut interface::PredictionModeContextMap<InputReferenceMut>,
+        &mut [interface::StaticCommand],
+        interface::InputPair,
+        &mut Alloc,
+    ),
+>(
+    r: &mut InputType,
+    w: &mut OutputType,
+    input_buffer: &mut [u8],
+    output_buffer: &mut [u8],
+    params: &BrotliEncoderParams,
+    alloc: Alloc,
+    metablock_callback: &mut MetablockCallback,
+    dict: &[u8],
+    unexpected_eof_error_constant: ErrType,
+    allocation_error: Option<ErrType>,
+) -> Result<usize, ErrType>
+where
+    InputType: CustomRead<ErrType>,
+    OutputType: CustomWrite<ErrType>,
+{
     assert!(!input_buffer.is_empty());
     assert!(!output_buffer.is_empty());
     let mut s_orig = BrotliEncoderStateStruct::new(alloc);
     s_orig.params = params.clone();
     if !dict.is_empty() {
         s_orig.set_custom_dictionary(dict.len(), dict);
+    }
+    if s_orig.allocation_failed() {
+        BrotliEncoderDestroyInstance(&mut s_orig);
+        return Err(allocation_error.unwrap_or(unexpected_eof_error_constant));
     }
     let mut next_in_offset: usize = 0;
     let mut next_out_offset: usize = 0;
@@ -307,6 +354,10 @@ where
                 &mut total_out,
                 metablock_callback,
             );
+            if s.allocation_failed() {
+                BrotliEncoderDestroyInstance(s);
+                return Err(allocation_error.unwrap_or(unexpected_eof_error_constant));
+            }
             let fin = s.is_finished();
             if available_out == 0 || fin {
                 let lim = output_buffer.len() - available_out;

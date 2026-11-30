@@ -395,7 +395,7 @@ where
         if result {
             compression_result = Ok(out_offset);
             break;
-        } else if state.hasher_allocation_failed {
+        } else if state.allocation_failed() {
             compression_result = Err(BrotliEncoderThreadError::InsufficientOutputSpace);
             break;
         } else if available_out == 0 {
@@ -520,7 +520,7 @@ where
         })();
         if let Err(error) = setup {
             hasher.free(alloc_per_thread[num_threads - 1].0.unwrap_input().0);
-            let mut setup_result = Err(error);
+            let mut setup_error = error;
             for thread in alloc_per_thread.iter_mut() {
                 match mem::replace(
                     &mut thread.0,
@@ -537,7 +537,7 @@ where
                             thread.0 =
                                 InternalSendAlloc::A(thread_result.alloc, UnionHasher::Uninit);
                         }
-                        Err(join_error) => setup_result = Err(join_error),
+                        Err(join_error) => setup_error = join_error,
                     },
                     other => thread.0 = other,
                 }
@@ -545,7 +545,7 @@ where
             if let Ok(retrieved_owned_input) = spawner_and_input.unwrap() {
                 *owned_input = Owned::new(retrieved_owned_input.0);
             }
-            return setup_result;
+            return Err(setup_error);
         }
         let (alloc, _extra) = alloc_per_thread[num_threads - 1].replace_with_default();
         compression_last_thread_result = spawner_and_input.view(move |input_and_params:&(SliceW, BrotliEncoderParams)| -> CompressionThreadResult<Alloc> {

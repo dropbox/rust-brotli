@@ -33,19 +33,16 @@ impl<R: Read, BufferType: SliceWrapperMut<u8>, Alloc: BrotliAlloc>
     CompressorReaderCustomAlloc<R, BufferType, Alloc>
 {
     pub fn new(r: R, buffer: BufferType, alloc: Alloc, q: u32, lgwin: u32) -> Self {
-        CompressorReaderCustomAlloc::<R, BufferType, Alloc>(CompressorReaderCustomIo::<
-            Error,
-            IntoIoReader<R>,
-            BufferType,
-            Alloc,
-        >::new(
+        let mut reader = CompressorReaderCustomIo::<Error, IntoIoReader<R>, BufferType, Alloc>::new(
             IntoIoReader::<R>(r),
             buffer,
             alloc,
             Error::new(ErrorKind::InvalidData, "Invalid Data"),
             q,
             lgwin,
-        ))
+        );
+        reader.allocation_error = Some(|| ErrorKind::OutOfMemory.into());
+        Self(reader)
     }
 
     pub fn get_ref(&self) -> &R {
@@ -119,6 +116,7 @@ pub struct CompressorReaderCustomIo<
     input: R,
     input_eof: bool,
     error_if_invalid_data: Option<ErrType>,
+    allocation_error: Option<fn() -> ErrType>,
     state: StateWrapper<Alloc>,
 }
 struct StateWrapper<Alloc: BrotliAlloc>(BrotliEncoderStateStruct<Alloc>);
@@ -149,6 +147,7 @@ impl<ErrType, R: CustomRead<ErrType>, BufferType: SliceWrapperMut<u8>, Alloc: Br
             input: r,
             state: StateWrapper(BrotliEncoderStateStruct::new(alloc)),
             error_if_invalid_data: Some(invalid_data_error_type),
+            allocation_error: None,
         };
         ret.state
             .0
@@ -177,18 +176,7 @@ impl<ErrType, R: CustomRead<ErrType>, BufferType: SliceWrapperMut<u8>, Alloc: Br
         }
     }
     pub fn into_inner(self) -> R {
-        match self {
-            CompressorReaderCustomIo {
-                input_buffer: _ib,
-                total_out: _to,
-                input_offset: _io,
-                input_len: _len,
-                input,
-                input_eof: _ieof,
-                error_if_invalid_data: _eiid,
-                state: _state,
-            } => input,
-        }
+        self.input
     }
     pub fn get_ref(&self) -> &R {
         &self.input
@@ -198,6 +186,11 @@ impl<ErrType, R: CustomRead<ErrType>, BufferType: SliceWrapperMut<u8>, Alloc: Br
     CustomRead<ErrType> for CompressorReaderCustomIo<ErrType, R, BufferType, Alloc>
 {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, ErrType> {
+        if self.state.0.allocation_failed() {
+            if let Some(error) = self.allocation_error {
+                return Err(error());
+            }
+        }
         let mut nop_callback =
             |_data: &mut interface::PredictionModeContextMap<interface::InputReferenceMut>,
              _cmds: &mut [interface::StaticCommand],
@@ -244,6 +237,11 @@ impl<ErrType, R: CustomRead<ErrType>, BufferType: SliceWrapperMut<u8>, Alloc: Br
                 self.copy_to_front();
             }
             if !ret {
+                if self.state.0.allocation_failed() {
+                    if let Some(error) = self.allocation_error {
+                        return Err(error());
+                    }
+                }
                 return Err(self.error_if_invalid_data.take().unwrap());
             }
             if self.state.0.is_finished() {
