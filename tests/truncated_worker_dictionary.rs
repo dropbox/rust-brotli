@@ -7,8 +7,9 @@ use std::io::Read;
 
 use alloc_stdlib::heap_alloc::WrapBox;
 use brotli::enc::{
-    compress_multi_no_threadpool, BrotliEncoderMaxCompressedSizeMulti, BrotliEncoderParams, Owned,
-    SendAlloc, StandardAlloc, UnionHasher,
+    compress_multi_no_threadpool, BrotliCompressCustomIoCustomDict,
+    BrotliEncoderMaxCompressedSizeMulti, BrotliEncoderParams, IoReaderWrapper, IoWriterWrapper,
+    Owned, SendAlloc, StandardAlloc, UnionHasher,
 };
 use brotli::Decompressor;
 
@@ -65,4 +66,44 @@ fn compress_multi_roundtrips_when_a_shared_dictionary_is_truncated() {
         ..Default::default()
     };
     compress_and_roundtrip(&input, 2, &params);
+}
+
+#[test]
+fn dictionary_truncation_uses_the_sanitized_window() {
+    let mut state = 12u32;
+    let dictionary: Vec<_> = (0..800)
+        .map(|_| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 24) as u8
+        })
+        .collect();
+    let input = &dictionary[..160];
+    let compress = |lgwin| {
+        let params = BrotliEncoderParams {
+            quality: 9,
+            lgwin,
+            ..Default::default()
+        };
+        let mut remaining = input;
+        let mut output = Vec::new();
+        BrotliCompressCustomIoCustomDict(
+            &mut IoReaderWrapper(&mut remaining),
+            &mut IoWriterWrapper(&mut output),
+            &mut [0; 4096],
+            &mut [0; 4096],
+            &params,
+            StandardAlloc::default(),
+            &mut |_, _, _, _| (),
+            &dictionary,
+            std::io::ErrorKind::UnexpectedEof.into(),
+        )
+        .unwrap();
+        let mut decoded = Vec::new();
+        Decompressor::new_with_custom_dict(&output[..], 4096, WrapBox::from(dictionary.clone()))
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, input);
+        output
+    };
+    assert_eq!(compress(9), compress(10));
 }
