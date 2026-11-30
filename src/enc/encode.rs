@@ -30,7 +30,7 @@ use super::histogram::{
 };
 use super::interface;
 use super::metablock::{
-    BrotliBuildMetaBlock, BrotliBuildMetaBlockGreedy, BrotliInitDistanceParams,
+    try_build_meta_block, BrotliBuildMetaBlockGreedy, BrotliInitDistanceParams,
     BrotliOptimizeHistograms,
 };
 pub use super::parameters::BrotliEncoderParameter;
@@ -1962,7 +1962,8 @@ fn WriteMetaBlockInternal<Alloc: BrotliAlloc, Cb>(
     storage_ix: &mut usize,
     storage: &mut [u8],
     cb: &mut Cb,
-) where
+) -> bool
+where
     Cb: FnMut(
         &mut interface::PredictionModeContextMap<InputReferenceMut>,
         &mut [interface::StaticCommand],
@@ -1982,7 +1983,7 @@ fn WriteMetaBlockInternal<Alloc: BrotliAlloc, Cb>(
     let mut block_params = params.clone();
     if bytes == 0usize {
         WriteEmptyLastBlocksInternal(params, storage_ix, storage);
-        return;
+        return true;
     }
     if !should_compress(
         data,
@@ -2010,7 +2011,7 @@ fn WriteMetaBlockInternal<Alloc: BrotliAlloc, Cb>(
         if actual_is_last != is_last {
             WriteEmptyLastBlocksInternal(params, storage_ix, storage);
         }
-        return;
+        return true;
     }
     let saved_byte_location = (*storage_ix) >> 3;
     let last_bytes: u16 =
@@ -2092,23 +2093,26 @@ fn WriteMetaBlockInternal<Alloc: BrotliAlloc, Cb>(
                 num_commands,
                 &mut mb,
             );
-        } else {
-            BrotliBuildMetaBlock(
-                alloc,
-                data,
-                wrapped_last_flush_pos as usize,
-                mask,
-                &mut block_params,
-                prev_byte,
-                prev_byte2,
-                commands,
-                num_commands,
-                literal_context_mode,
-                lit_scratch_space,
-                cmd_scratch_space,
-                dst_scratch_space,
-                &mut mb,
-            );
+        } else if try_build_meta_block(
+            alloc,
+            data,
+            wrapped_last_flush_pos as usize,
+            mask,
+            &mut block_params,
+            prev_byte,
+            prev_byte2,
+            commands,
+            num_commands,
+            literal_context_mode,
+            lit_scratch_space,
+            cmd_scratch_space,
+            dst_scratch_space,
+            &mut mb,
+        )
+        .is_none()
+        {
+            mb.destroy(alloc);
+            return false;
         }
         if params.quality >= 4i32 {
             let mut num_effective_dist_codes = block_params.dist.alphabet_size;
@@ -2165,6 +2169,7 @@ fn WriteMetaBlockInternal<Alloc: BrotliAlloc, Cb>(
     if actual_is_last != is_last {
         WriteEmptyLastBlocksInternal(params, storage_ix, storage);
     }
+    true
 }
 
 fn ChooseDistanceParams(params: &mut BrotliEncoderParams) {
@@ -2500,7 +2505,7 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
             //s.storage_.slice_mut()[0] = (*s).last_bytes_ as u8;
             //s.storage_.slice_mut()[1] = ((*s).last_bytes_ >> 8) as u8;
 
-            WriteMetaBlockInternal(
+            if !WriteMetaBlockInternal(
                 &mut self.m8,
                 &mut self.ringbuffer_.data_mo.slice_mut()[self.ringbuffer_.buffer_index..],
                 mask as usize,
@@ -2523,7 +2528,10 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
                 &mut storage_ix,
                 self.storage_.slice_mut(),
                 callback,
-            );
+            ) {
+                self.allocation_failed = true;
+                return false;
+            }
 
             self.last_bytes_ = self.storage_.slice()[(storage_ix >> 3)] as u16
                 | ((self.storage_.slice()[1 + (storage_ix >> 3)] as u16) << 8);

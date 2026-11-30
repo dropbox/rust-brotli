@@ -1,4 +1,5 @@
 pub use alloc::Allocator;
+use alloc::SliceWrapper;
 
 #[cfg(feature = "std")]
 use alloc_stdlib::StandardAlloc;
@@ -553,4 +554,13 @@ pub(crate) fn alloc_or_default<T, A: Allocator<T>>(
     len: usize,
 ) -> A::AllocatedMemory {
     alloc_if(len > 0, alloc, len)
+}
+
+pub(crate) fn try_allocate<T, A: Allocator<T>>(alloc: &mut A, len: usize) -> Option<A::AllocatedMemory> {
+    let memory = alloc_or_default(alloc, len);
+    if memory.len() < len {
+        alloc.free_cell(memory);
+        return None;
+    }
+    Some(memory)
 }

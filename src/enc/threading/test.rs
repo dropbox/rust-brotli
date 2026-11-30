@@ -194,6 +194,43 @@ fn compress_multi_propagates_zopfli_allocation_failure() {
 }
 
 #[test]
+fn compress_multi_rejects_short_block_id_remap_buffer() {
+    static INPUT: &[u8] = include_bytes!("../../../testdata/alice29.txt");
+    let params = BrotliEncoderParams::default();
+    let mut output = std::vec![0; crate::enc::BrotliEncoderMaxCompressedSizeMulti(INPUT.len(), 2)];
+
+    for failed_worker in 0..2 {
+        let mut input = Owned::new(TestSlice(INPUT));
+        // At quality 11 the first u16 allocation is the literal block ID remap table.
+        let mut allocators = [0, 1].map(|worker| {
+            SendAlloc::new(
+                ShortAllocator::new::<u16>(usize::from(worker == failed_worker)),
+                UnionHasher::Uninit,
+            )
+        });
+        let result = crate::enc::compress_multi_no_threadpool(
+            &params,
+            &mut input,
+            &mut output,
+            &mut allocators,
+        );
+
+        assert!(matches!(
+            result,
+            Err(BrotliEncoderThreadError::InsufficientOutputSpace)
+        ));
+        assert_eq!(input.view().slice(), INPUT);
+        assert_eq!(
+            allocators[failed_worker].unwrap_view_mut().0.matching_allocations,
+            1
+        );
+        for allocator in &mut allocators {
+            assert_eq!(allocator.unwrap_view_mut().0.live_allocations, 0);
+        }
+    }
+}
+
+#[test]
 fn one_shot_compression_propagates_allocation_failure() {
     use crate::enc::backward_references::BrotliEncoderMode;
     use crate::enc::encode::encoder_compress;

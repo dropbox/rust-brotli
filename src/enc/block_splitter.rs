@@ -15,7 +15,7 @@ use super::histogram::{
 };
 use super::util::FastLog2;
 use super::vectorization::{sum8i, v256, v256i, Mem256f};
-use crate::enc::combined_alloc::allocate;
+use crate::enc::combined_alloc::{alloc_default, allocate, try_allocate};
 use crate::enc::floatX;
 
 static kMaxLiteralHistograms: usize = 100usize;
@@ -712,7 +712,8 @@ fn SplitByteVector<
     params: &BrotliEncoderParams,
     scratch_space: &mut HistogramType::i32vec,
     split: &mut BlockSplit<Alloc>,
-) where
+) -> Option<()>
+where
     u64: core::convert::From<IntegerType>,
 {
     let data_size: usize = HistogramType::default().slice().len();
@@ -722,7 +723,7 @@ fn SplitByteVector<
     }
     if length == 0usize {
         split.num_types = 1;
-        return;
+        return Some(());
     } else if length < kMinLengthForBlockSplitting {
         {
             if split.types_alloc_size() < split.num_blocks.wrapping_add(1) {
@@ -735,7 +736,7 @@ fn SplitByteVector<
                 while _new_size < split.num_blocks.wrapping_add(1) {
                     _new_size = _new_size.wrapping_mul(2);
                 }
-                let mut new_array = allocate::<u8, _>(alloc, _new_size);
+                let mut new_array = try_allocate::<u8, _>(alloc, _new_size)?;
                 new_array.slice_mut()[..split.types_alloc_size()]
                     .clone_from_slice(&split.types.slice()[..split.types_alloc_size()]);
                 <Alloc as Allocator<u8>>::free_cell(
@@ -754,7 +755,7 @@ fn SplitByteVector<
                 while _new_size < split.num_blocks.wrapping_add(1) {
                     _new_size = _new_size.wrapping_mul(2);
                 }
-                let mut new_array = allocate::<u32, _>(alloc, _new_size);
+                let mut new_array = try_allocate::<u32, _>(alloc, _new_size)?;
                 new_array.slice_mut()[..split.lengths_alloc_size()]
                     .clone_from_slice(&split.lengths.slice()[..split.lengths_alloc_size()]);
                 <Alloc as Allocator<u32>>::free_cell(
@@ -767,9 +768,9 @@ fn SplitByteVector<
         split.types.slice_mut()[split.num_blocks] = 0u8;
         split.lengths.slice_mut()[split.num_blocks] = length as u32;
         split.num_blocks = split.num_blocks.wrapping_add(1);
-        return;
+        return Some(());
     }
-    let mut histograms = allocate::<HistogramType, _>(alloc, num_histograms);
+    let mut histograms = try_allocate::<HistogramType, _>(alloc, num_histograms)?;
 
     InitialEntropyCodes(
         data,
@@ -785,14 +786,20 @@ fn SplitByteVector<
         num_histograms,
         histograms.slice_mut(),
     );
-    {
-        let mut block_ids = allocate::<u8, _>(alloc, length);
+    let mut block_ids = alloc_default::<u8, Alloc>();
+    let mut insert_cost = alloc_default::<floatX, Alloc>();
+    let mut cost = alloc_default::<Mem256f, Alloc>();
+    let mut switch_signal = alloc_default::<u8, Alloc>();
+    let mut new_id = alloc_default::<u16, Alloc>();
+    let num_blocks = (|| {
+        let bitmaplen = (num_histograms + 7) >> 3;
+        block_ids = try_allocate::<u8, _>(alloc, length)?;
+        insert_cost = try_allocate::<floatX, _>(alloc, data_size * num_histograms)?;
+        cost = try_allocate::<Mem256f, _>(alloc, bitmaplen)?;
+        switch_signal = try_allocate::<u8, _>(alloc, length.checked_mul(bitmaplen)?)?;
+        new_id = try_allocate::<u16, _>(alloc, num_histograms)?;
+
         let mut num_blocks: usize = 0usize;
-        let bitmaplen: usize = num_histograms.wrapping_add(7) >> 3;
-        let mut insert_cost = allocate::<floatX, _>(alloc, data_size.wrapping_mul(num_histograms));
-        let mut cost = allocate::<Mem256f, _>(alloc, ((num_histograms + 7) >> 3));
-        let mut switch_signal = allocate::<u8, _>(alloc, length.wrapping_mul(bitmaplen));
-        let mut new_id = allocate::<u16, _>(alloc, num_histograms);
         let iters: usize = (if params.quality <= 11 { 3i32 } else { 10i32 }) as usize;
         for _i in 0usize..iters {
             num_blocks = FindBlocks(
@@ -820,11 +827,14 @@ fn SplitByteVector<
                 histograms.slice_mut(),
             );
         }
-        <Alloc as Allocator<floatX>>::free_cell(alloc, insert_cost);
-        <Alloc as Allocator<Mem256f>>::free_cell(alloc, cost);
-        <Alloc as Allocator<u8>>::free_cell(alloc, switch_signal);
-        <Alloc as Allocator<u16>>::free_cell(alloc, new_id);
-        <Alloc as Allocator<HistogramType>>::free_cell(alloc, histograms);
+        Some(num_blocks)
+    })();
+    <Alloc as Allocator<floatX>>::free_cell(alloc, insert_cost);
+    <Alloc as Allocator<Mem256f>>::free_cell(alloc, cost);
+    <Alloc as Allocator<u8>>::free_cell(alloc, switch_signal);
+    <Alloc as Allocator<u16>>::free_cell(alloc, new_id);
+    <Alloc as Allocator<HistogramType>>::free_cell(alloc, histograms);
+    if let Some(num_blocks) = num_blocks {
         ClusterBlocks::<HistogramType, Alloc, IntegerType>(
             alloc,
             data,
@@ -834,8 +844,9 @@ fn SplitByteVector<
             block_ids.slice_mut(),
             split,
         );
-        <Alloc as Allocator<u8>>::free_cell(alloc, block_ids);
     }
+    <Alloc as Allocator<u8>>::free_cell(alloc, block_ids);
+    num_blocks.map(|_| ())
 }
 
 pub fn BrotliSplitBlock<
@@ -863,15 +874,58 @@ pub fn BrotliSplitBlock<
     insert_and_copy_split: &mut BlockSplit<Alloc>,
     dist_split: &mut BlockSplit<Alloc>,
 ) {
+    try_split_block(
+        alloc,
+        cmds,
+        num_commands,
+        data,
+        pos,
+        mask,
+        params,
+        lit_scratch_space,
+        cmd_scratch_space,
+        dst_scratch_space,
+        literal_split,
+        insert_and_copy_split,
+        dist_split,
+    )
+    .expect("failed to allocate block splitter buffers");
+}
+
+pub(crate) fn try_split_block<
+    Alloc: alloc::Allocator<u8>
+        + alloc::Allocator<u16>
+        + alloc::Allocator<u32>
+        + alloc::Allocator<floatX>
+        + alloc::Allocator<Mem256f>
+        + alloc::Allocator<HistogramLiteral>
+        + alloc::Allocator<HistogramCommand>
+        + alloc::Allocator<HistogramDistance>
+        + alloc::Allocator<HistogramPair>,
+>(
+    alloc: &mut Alloc,
+    cmds: &[Command],
+    num_commands: usize,
+    data: &[u8],
+    pos: usize,
+    mask: usize,
+    params: &BrotliEncoderParams,
+    lit_scratch_space: &mut <HistogramLiteral as CostAccessors>::i32vec,
+    cmd_scratch_space: &mut <HistogramCommand as CostAccessors>::i32vec,
+    dst_scratch_space: &mut <HistogramDistance as CostAccessors>::i32vec,
+    literal_split: &mut BlockSplit<Alloc>,
+    insert_and_copy_split: &mut BlockSplit<Alloc>,
+    dist_split: &mut BlockSplit<Alloc>,
+) -> Option<()> {
     {
         /*for (i, cmd) in cmds[..num_commands].iter().enumerate() {
             println_stderr!("C {:} {:} {:} {:} {:} {:}",
                             i, cmd.insert_len_, cmd.copy_len_, cmd.dist_extra_, cmd.cmd_prefix_, cmd.dist_prefix_);
         }*/
         let literals_count: usize = CountLiterals(cmds, num_commands);
-        let mut literals = allocate::<u8, _>(alloc, literals_count);
+        let mut literals = try_allocate::<u8, _>(alloc, literals_count)?;
         CopyLiteralsToByteArray(cmds, num_commands, data, pos, mask, literals.slice_mut());
-        SplitByteVector::<HistogramLiteral, Alloc, u8>(
+        let result = SplitByteVector::<HistogramLiteral, Alloc, u8>(
             alloc,
             literals.slice(),
             literals_count,
@@ -884,13 +938,14 @@ pub fn BrotliSplitBlock<
             literal_split,
         );
         <Alloc as Allocator<u8>>::free_cell(alloc, literals);
+        result?;
     }
     {
-        let mut insert_and_copy_codes = allocate::<u16, _>(alloc, num_commands);
+        let mut insert_and_copy_codes = try_allocate::<u16, _>(alloc, num_commands)?;
         for i in 0..min(num_commands, cmds.len()) {
             insert_and_copy_codes.slice_mut()[i] = (cmds[i]).cmd_prefix_;
         }
-        SplitByteVector::<HistogramCommand, Alloc, u16>(
+        let result = SplitByteVector::<HistogramCommand, Alloc, u16>(
             alloc,
             insert_and_copy_codes.slice(),
             num_commands,
@@ -903,9 +958,10 @@ pub fn BrotliSplitBlock<
             insert_and_copy_split,
         );
         <Alloc as Allocator<u16>>::free_cell(alloc, insert_and_copy_codes);
+        result?;
     }
     {
-        let mut distance_prefixes = allocate::<u16, _>(alloc, num_commands);
+        let mut distance_prefixes = try_allocate::<u16, _>(alloc, num_commands)?;
         let mut j: usize = 0usize;
         for i in 0usize..num_commands {
             let cmd = &cmds[i];
@@ -914,7 +970,7 @@ pub fn BrotliSplitBlock<
                 j = j.wrapping_add(1);
             }
         }
-        SplitByteVector::<HistogramDistance, Alloc, u16>(
+        let result = SplitByteVector::<HistogramDistance, Alloc, u16>(
             alloc,
             distance_prefixes.slice(),
             j,
@@ -927,5 +983,7 @@ pub fn BrotliSplitBlock<
             dist_split,
         );
         <Alloc as Allocator<u16>>::free_cell(alloc, distance_prefixes);
+        result?;
     }
+    Some(())
 }
