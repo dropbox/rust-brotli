@@ -3164,6 +3164,8 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
 
 const BROTLI_ENCODER_VERSION: u32 = 0x0900_1003;
 
+// Older compilers, including the 1.59 MSRV, miss the use in the `const _` check below.
+#[allow(dead_code)]
 const fn parse_version_component(component: &str) -> u32 {
     let bytes = component.as_bytes();
     let mut value = 0;
@@ -3179,6 +3181,7 @@ const fn parse_version_component(component: &str) -> u32 {
     value
 }
 
+#[allow(dead_code)]
 const fn cargo_package_version() -> u32 {
     let major = parse_version_component(env!("CARGO_PKG_VERSION_MAJOR"));
     let minor = parse_version_component(env!("CARGO_PKG_VERSION_MINOR"));
