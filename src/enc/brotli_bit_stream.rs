@@ -35,7 +35,7 @@ use super::static_dict::kNumDistanceCacheEntries;
 use super::util::floatX;
 use super::{find_stride, interface, prior_eval, stride_eval};
 use crate::enc::backward_references::BrotliEncoderParams;
-use crate::enc::combined_alloc::{alloc_default, alloc_or_default, allocate};
+use crate::enc::combined_alloc::{alloc_default, alloc_or_default, allocate, try_allocate};
 use crate::VERSION;
 
 pub struct PrefixCodeRange {
@@ -1780,7 +1780,7 @@ fn RunLengthCodeZeros(
     }
 }
 
-fn EncodeContextMap<AllocU32: alloc::Allocator<u32>>(
+fn try_encode_context_map<AllocU32: alloc::Allocator<u32>>(
     m: &mut AllocU32,
     context_map: &[u32],
     context_map_size: usize,
@@ -1788,8 +1788,7 @@ fn EncodeContextMap<AllocU32: alloc::Allocator<u32>>(
     tree: &mut [HuffmanTree],
     storage_ix: &mut usize,
     storage: &mut [u8],
-) {
-    let mut rle_symbols: AllocU32::AllocatedMemory;
+) -> Option<()> {
     let mut max_run_length_prefix: u32 = 6u32;
     let mut num_rle_symbols: usize = 0usize;
     static kSymbolMask: u32 = (1u32 << 9) - 1;
@@ -1797,9 +1796,9 @@ fn EncodeContextMap<AllocU32: alloc::Allocator<u32>>(
     let mut bits: [u16; 272] = [0; 272];
     StoreVarLenUint8(num_clusters.wrapping_sub(1) as u64, storage_ix, storage);
     if num_clusters == 1 {
-        return;
+        return Some(());
     }
-    rle_symbols = alloc_or_default::<u32, _>(m, context_map_size);
+    let mut rle_symbols = try_allocate::<u32, _>(m, context_map_size)?;
     MoveToFrontTransform(context_map, context_map_size, rle_symbols.slice_mut());
     RunLengthCodeZeros(
         context_map_size,
@@ -1855,10 +1854,11 @@ fn EncodeContextMap<AllocU32: alloc::Allocator<u32>>(
     }
     BrotliWriteBits(1, 1, storage_ix, storage);
     m.free_cell(rle_symbols);
+    Some(())
 }
 
 impl<Alloc: Allocator<u8> + Allocator<u16>> BlockEncoder<'_, Alloc> {
-    fn build_and_store_entropy_codes<HistogramType: SliceWrapper<u32>>(
+    fn try_build_and_store_entropy_codes<HistogramType: SliceWrapper<u32>>(
         &mut self,
         m: &mut Alloc,
         histograms: &[HistogramType],
@@ -1867,10 +1867,10 @@ impl<Alloc: Allocator<u8> + Allocator<u16>> BlockEncoder<'_, Alloc> {
         tree: &mut [HuffmanTree],
         storage_ix: &mut usize,
         storage: &mut [u8],
-    ) {
+    ) -> Option<()> {
         let table_size: usize = histograms_size.wrapping_mul(self.histogram_length_);
-        self.depths_ = alloc_or_default::<u8, _>(m, table_size);
-        self.bits_ = alloc_or_default::<u16, _>(m, table_size);
+        self.depths_ = try_allocate::<u8, _>(m, table_size)?;
+        self.bits_ = try_allocate::<u16, _>(m, table_size)?;
         {
             for i in 0usize..histograms_size {
                 let ix: usize = i.wrapping_mul(self.histogram_length_);
@@ -1886,6 +1886,7 @@ impl<Alloc: Allocator<u8> + Allocator<u16>> BlockEncoder<'_, Alloc> {
                 );
             }
         }
+        Some(())
     }
 
     fn store_symbol(&mut self, symbol: usize, storage_ix: &mut usize, storage: &mut [u8]) {
@@ -2032,7 +2033,7 @@ pub fn JumpToByteBoundary(storage_ix: &mut usize, storage: &mut [u8]) {
     storage[(*storage_ix >> 3)] = 0u8;
 }
 
-pub(crate) fn store_meta_block<Alloc: BrotliAlloc, Cb>(
+pub(crate) fn try_store_meta_block<Alloc: BrotliAlloc, Cb>(
     alloc: &mut Alloc,
     input: &[u8],
     start_pos: usize,
@@ -2051,7 +2052,8 @@ pub(crate) fn store_meta_block<Alloc: BrotliAlloc, Cb>(
     storage_ix: &mut usize,
     storage: &mut [u8],
     callback: &mut Cb,
-) where
+) -> Option<()>
+where
     Cb: FnMut(
         &mut interface::PredictionModeContextMap<InputReferenceMut>,
         &mut [interface::StaticCommand],
@@ -2087,7 +2089,7 @@ pub(crate) fn store_meta_block<Alloc: BrotliAlloc, Cb>(
         num_effective_distance_symbols = BROTLI_NUM_HISTOGRAM_DISTANCE_SYMBOLS;
     }
     StoreCompressedMetaBlockHeader(is_last, length, storage_ix, storage);
-    let mut tree = allocate::<HuffmanTree, _>(alloc, 2 * 704 + 1);
+    let mut tree = try_allocate::<HuffmanTree, _>(alloc, 2 * BROTLI_NUM_COMMAND_SYMBOLS + 1)?;
     literal_enc = BlockEncoder::new(
         BROTLI_NUM_LITERAL_SYMBOLS,
         mb.literal_split.num_types,
@@ -2122,142 +2124,145 @@ pub(crate) fn store_meta_block<Alloc: BrotliAlloc, Cb>(
     for _i in 0usize..mb.literal_split.num_types {
         BrotliWriteBits(2, literal_context_mode as (u64), storage_ix, storage);
     }
-    if mb.literal_context_map_size == 0usize {
-        StoreTrivialContextMap(
-            mb.literal_histograms_size,
-            6,
-            tree.slice_mut(),
-            storage_ix,
-            storage,
-        );
-    } else {
-        EncodeContextMap(
-            alloc,
-            mb.literal_context_map.slice(),
-            mb.literal_context_map_size,
-            mb.literal_histograms_size,
-            tree.slice_mut(),
-            storage_ix,
-            storage,
-        );
-    }
-    if mb.distance_context_map_size == 0usize {
-        StoreTrivialContextMap(
-            mb.distance_histograms_size,
-            2usize,
-            tree.slice_mut(),
-            storage_ix,
-            storage,
-        );
-    } else {
-        EncodeContextMap(
-            alloc,
-            mb.distance_context_map.slice(),
-            mb.distance_context_map_size,
-            mb.distance_histograms_size,
-            tree.slice_mut(),
-            storage_ix,
-            storage,
-        );
-    }
-    literal_enc.build_and_store_entropy_codes(
-        alloc,
-        mb.literal_histograms.slice(),
-        mb.literal_histograms_size,
-        BROTLI_NUM_LITERAL_SYMBOLS,
-        tree.slice_mut(),
-        storage_ix,
-        storage,
-    );
-    command_enc.build_and_store_entropy_codes(
-        alloc,
-        mb.command_histograms.slice(),
-        mb.command_histograms_size,
-        BROTLI_NUM_COMMAND_SYMBOLS,
-        tree.slice_mut(),
-        storage_ix,
-        storage,
-    );
-    distance_enc.build_and_store_entropy_codes(
-        alloc,
-        mb.distance_histograms.slice(),
-        mb.distance_histograms_size,
-        num_distance_symbols as usize,
-        tree.slice_mut(),
-        storage_ix,
-        storage,
-    );
-    {
-        <Alloc as Allocator<HuffmanTree>>::free_cell(alloc, core::mem::take(&mut tree));
-    }
-    for i in 0usize..n_commands {
-        let cmd: Command = commands[i];
-        let cmd_code: usize = cmd.cmd_prefix_ as usize;
-        command_enc.store_symbol(cmd_code, storage_ix, storage);
-        StoreCommandExtra(&cmd, storage_ix, storage);
+    let entropy_result = (|| {
         if mb.literal_context_map_size == 0usize {
-            let mut j: usize;
-            j = cmd.insert_len_ as usize;
-            while j != 0usize {
-                {
-                    literal_enc.store_symbol(input[(pos & mask)] as usize, storage_ix, storage);
-                    pos = pos.wrapping_add(1);
-                }
-                j = j.wrapping_sub(1);
-            }
+            StoreTrivialContextMap(
+                mb.literal_histograms_size,
+                6,
+                tree.slice_mut(),
+                storage_ix,
+                storage,
+            );
         } else {
-            let mut j: usize;
-            j = cmd.insert_len_ as usize;
-            while j != 0usize {
-                {
-                    let context: usize =
-                        Context(prev_byte, prev_byte2, literal_context_mode) as usize;
-                    let literal: u8 = input[(pos & mask)];
-                    literal_enc.store_symbol_with_context(
-                        literal as usize,
-                        context,
-                        mb.literal_context_map.slice(),
-                        storage_ix,
-                        storage,
-                        6usize,
-                    );
-                    prev_byte2 = prev_byte;
-                    prev_byte = literal;
-                    pos = pos.wrapping_add(1);
+            try_encode_context_map(
+                alloc,
+                mb.literal_context_map.slice(),
+                mb.literal_context_map_size,
+                mb.literal_histograms_size,
+                tree.slice_mut(),
+                storage_ix,
+                storage,
+            )?;
+        }
+        if mb.distance_context_map_size == 0usize {
+            StoreTrivialContextMap(
+                mb.distance_histograms_size,
+                2usize,
+                tree.slice_mut(),
+                storage_ix,
+                storage,
+            );
+        } else {
+            try_encode_context_map(
+                alloc,
+                mb.distance_context_map.slice(),
+                mb.distance_context_map_size,
+                mb.distance_histograms_size,
+                tree.slice_mut(),
+                storage_ix,
+                storage,
+            )?;
+        }
+        literal_enc.try_build_and_store_entropy_codes(
+            alloc,
+            mb.literal_histograms.slice(),
+            mb.literal_histograms_size,
+            BROTLI_NUM_LITERAL_SYMBOLS,
+            tree.slice_mut(),
+            storage_ix,
+            storage,
+        )?;
+        command_enc.try_build_and_store_entropy_codes(
+            alloc,
+            mb.command_histograms.slice(),
+            mb.command_histograms_size,
+            BROTLI_NUM_COMMAND_SYMBOLS,
+            tree.slice_mut(),
+            storage_ix,
+            storage,
+        )?;
+        distance_enc.try_build_and_store_entropy_codes(
+            alloc,
+            mb.distance_histograms.slice(),
+            mb.distance_histograms_size,
+            num_distance_symbols as usize,
+            tree.slice_mut(),
+            storage_ix,
+            storage,
+        )
+    })();
+    <Alloc as Allocator<HuffmanTree>>::free_cell(alloc, tree);
+    if entropy_result.is_some() {
+        for i in 0usize..n_commands {
+            let cmd: Command = commands[i];
+            let cmd_code: usize = cmd.cmd_prefix_ as usize;
+            command_enc.store_symbol(cmd_code, storage_ix, storage);
+            StoreCommandExtra(&cmd, storage_ix, storage);
+            if mb.literal_context_map_size == 0usize {
+                let mut j: usize;
+                j = cmd.insert_len_ as usize;
+                while j != 0usize {
+                    {
+                        literal_enc.store_symbol(input[(pos & mask)] as usize, storage_ix, storage);
+                        pos = pos.wrapping_add(1);
+                    }
+                    j = j.wrapping_sub(1);
                 }
-                j = j.wrapping_sub(1);
+            } else {
+                let mut j: usize;
+                j = cmd.insert_len_ as usize;
+                while j != 0usize {
+                    {
+                        let context: usize =
+                            Context(prev_byte, prev_byte2, literal_context_mode) as usize;
+                        let literal: u8 = input[(pos & mask)];
+                        literal_enc.store_symbol_with_context(
+                            literal as usize,
+                            context,
+                            mb.literal_context_map.slice(),
+                            storage_ix,
+                            storage,
+                            6usize,
+                        );
+                        prev_byte2 = prev_byte;
+                        prev_byte = literal;
+                        pos = pos.wrapping_add(1);
+                    }
+                    j = j.wrapping_sub(1);
+                }
+            }
+            pos = pos.wrapping_add(cmd.copy_len() as usize);
+            if cmd.copy_len() != 0 {
+                prev_byte2 = input[(pos.wrapping_sub(2) & mask)];
+                prev_byte = input[(pos.wrapping_sub(1) & mask)];
+                if cmd.cmd_prefix_ as i32 >= 128i32 {
+                    let dist_code: usize = cmd.dist_prefix_ as usize & 0x03ff;
+                    let distnumextra: u32 = u32::from(cmd.dist_prefix_) >> 10; //FIXME: from command
+                    let distextra: u64 = cmd.dist_extra_ as (u64);
+                    if mb.distance_context_map_size == 0usize {
+                        distance_enc.store_symbol(dist_code, storage_ix, storage);
+                    } else {
+                        distance_enc.store_symbol_with_context(
+                            dist_code,
+                            cmd.distance_context() as usize,
+                            mb.distance_context_map.slice(),
+                            storage_ix,
+                            storage,
+                            2usize,
+                        );
+                    }
+                    BrotliWriteBits(distnumextra as u8, distextra, storage_ix, storage);
+                }
             }
         }
-        pos = pos.wrapping_add(cmd.copy_len() as usize);
-        if cmd.copy_len() != 0 {
-            prev_byte2 = input[(pos.wrapping_sub(2) & mask)];
-            prev_byte = input[(pos.wrapping_sub(1) & mask)];
-            if cmd.cmd_prefix_ as i32 >= 128i32 {
-                let dist_code: usize = cmd.dist_prefix_ as usize & 0x03ff;
-                let distnumextra: u32 = u32::from(cmd.dist_prefix_) >> 10; //FIXME: from command
-                let distextra: u64 = cmd.dist_extra_ as (u64);
-                if mb.distance_context_map_size == 0usize {
-                    distance_enc.store_symbol(dist_code, storage_ix, storage);
-                } else {
-                    distance_enc.store_symbol_with_context(
-                        dist_code,
-                        cmd.distance_context() as usize,
-                        mb.distance_context_map.slice(),
-                        storage_ix,
-                        storage,
-                        2usize,
-                    );
-                }
-                BrotliWriteBits(distnumextra as u8, distextra, storage_ix, storage);
-            }
+        if is_last {
+            JumpToByteBoundary(storage_ix, storage);
         }
     }
     distance_enc.cleanup(alloc);
     command_enc.cleanup(alloc);
     literal_enc.cleanup(alloc);
-    if is_last {
-        JumpToByteBoundary(storage_ix, storage);
-    }
+    entropy_result
 }
 
 fn BuildHistograms(

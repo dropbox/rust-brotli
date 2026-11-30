@@ -12,8 +12,8 @@ use super::backward_references::{
 };
 use super::bit_cost::{shannon_entropy, BitsEntropy};
 use super::brotli_bit_stream::{
-    store_meta_block, store_meta_block_fast, store_meta_block_trivial,
-    store_uncompressed_meta_block, BrotliWriteEmptyLastMetaBlock, BrotliWriteMetadataMetaBlock,
+    store_meta_block_fast, store_meta_block_trivial, store_uncompressed_meta_block,
+    try_store_meta_block, BrotliWriteEmptyLastMetaBlock, BrotliWriteMetadataMetaBlock,
     BrotliWritePaddingMetaBlock, MetaBlockSplit, RecoderState,
 };
 use super::combined_alloc::BrotliAlloc;
@@ -711,15 +711,15 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
     }
 }
 
-fn RingBufferInitBuffer<AllocU8: alloc::Allocator<u8>>(
+fn try_init_ring_buffer<AllocU8: alloc::Allocator<u8>>(
     m: &mut AllocU8,
     buflen: u32,
     rb: &mut RingBuffer<AllocU8>,
-) {
+) -> Option<()> {
     static kSlackForEightByteHashingEverywhere: usize = 7usize;
-    let mut new_data = m.alloc_cell(
-        ((2u32).wrapping_add(buflen) as usize).wrapping_add(kSlackForEightByteHashingEverywhere),
-    );
+    let allocation_size =
+        ((2u32).wrapping_add(buflen) as usize).wrapping_add(kSlackForEightByteHashingEverywhere);
+    let mut new_data = try_allocate(m, allocation_size)?;
     if !rb.data_mo.slice().is_empty() {
         let lim: usize = ((2u32).wrapping_add(rb.cur_size_) as usize)
             .wrapping_add(kSlackForEightByteHashingEverywhere);
@@ -737,6 +737,7 @@ fn RingBufferInitBuffer<AllocU8: alloc::Allocator<u8>>(
             .wrapping_add(rb.cur_size_ as usize)
             .wrapping_add(i)] = 0;
     }
+    Some(())
 }
 
 fn RingBufferWriteTail<AllocU8: alloc::Allocator<u8>>(
@@ -753,21 +754,21 @@ fn RingBufferWriteTail<AllocU8: alloc::Allocator<u8>>(
     }
 }
 
-fn RingBufferWrite<AllocU8: alloc::Allocator<u8>>(
+fn try_write_ring_buffer<AllocU8: alloc::Allocator<u8>>(
     m: &mut AllocU8,
     bytes: &[u8],
     n: usize,
     rb: &mut RingBuffer<AllocU8>,
-) {
+) -> Option<()> {
     if rb.pos_ == 0u32 && (n < rb.tail_size_ as usize) {
+        try_init_ring_buffer(m, n as u32, rb)?;
         rb.pos_ = n as u32;
-        RingBufferInitBuffer(m, rb.pos_, rb);
         rb.data_mo.slice_mut()[rb.buffer_index..(rb.buffer_index + n)]
             .clone_from_slice(&bytes[..n]);
-        return;
+        return Some(());
     }
     if rb.cur_size_ < rb.total_size_ {
-        RingBufferInitBuffer(m, rb.total_size_, rb);
+        try_init_ring_buffer(m, rb.total_size_, rb)?;
         rb.data_mo.slice_mut()[rb
             .buffer_index
             .wrapping_add(rb.size_ as usize)
@@ -811,6 +812,7 @@ fn RingBufferWrite<AllocU8: alloc::Allocator<u8>>(
     if rb.pos_ > 1u32 << 30 {
         rb.pos_ = rb.pos_ & (1u32 << 30).wrapping_sub(1) | 1u32 << 30;
     }
+    Some(())
 }
 
 impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
@@ -818,12 +820,17 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
         if !self.ensure_initialized() {
             return;
         }
-        RingBufferWrite(
+        if try_write_ring_buffer(
             &mut self.m8,
             input_buffer,
             input_size,
             &mut self.ringbuffer_,
-        );
+        )
+        .is_none()
+        {
+            self.allocation_failed = true;
+            return;
+        }
         self.input_pos_ = self.input_pos_.wrapping_add(input_size as u64);
         if (self.ringbuffer_).pos_ <= (self.ringbuffer_).mask_ {
             let start = (self.ringbuffer_)
@@ -1236,6 +1243,9 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
             hasher.ringbuffer_break = self.custom_dictionary_size;
         }
         self.copy_input_to_ring_buffer(dict_size, dict);
+        if self.allocation_failed {
+            return;
+        }
         self.last_flush_pos_ = dict_size as u64;
         self.last_processed_pos_ = dict_size as u64;
         let m16 = &mut self.m8;
@@ -2128,7 +2138,7 @@ where
             }
             BrotliOptimizeHistograms(num_effective_dist_codes as usize, &mut mb);
         }
-        store_meta_block(
+        let store_result = try_store_meta_block(
             alloc,
             data,
             wrapped_last_flush_pos as usize,
@@ -2149,6 +2159,9 @@ where
             cb,
         );
         mb.destroy(alloc);
+        if store_result.is_none() {
+            return false;
+        }
     }
     if bytes + 4 + saved_byte_location < (*storage_ix >> 3) {
         dist_cache[..4].clone_from_slice(&saved_dist_cache[..4]);
@@ -2417,8 +2430,13 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
                 .wrapping_add(1);
             if newsize > self.cmd_alloc_size_ {
                 newsize = newsize.wrapping_add(bytes.wrapping_div(4).wrapping_add(16) as usize);
-                self.cmd_alloc_size_ = newsize;
-                let mut new_commands = allocate::<Command, _>(&mut self.m8, newsize);
+                let mut new_commands = match try_allocate::<Command, _>(&mut self.m8, newsize) {
+                    Some(commands) => commands,
+                    None => {
+                        self.allocation_failed = true;
+                        return false;
+                    }
+                };
                 if !self.commands_.slice().is_empty() {
                     new_commands.slice_mut()[..self.num_commands_]
                         .clone_from_slice(&self.commands_.slice()[..self.num_commands_]);
@@ -2428,6 +2446,7 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
                     );
                 }
                 self.commands_ = new_commands;
+                self.cmd_alloc_size_ = newsize;
             }
         }
         if !InitOrStitchToPreviousBlock(
@@ -2969,6 +2988,9 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
             if remaining_block_size != 0usize && (*available_in != 0usize) {
                 let copy_input_size: usize = min(remaining_block_size, *available_in);
                 self.copy_input_to_ring_buffer(copy_input_size, &next_in_array[*next_in_offset..]);
+                if self.allocation_failed {
+                    return false;
+                }
                 *next_in_offset += copy_input_size;
                 *available_in = available_in.wrapping_sub(copy_input_size);
                 {
