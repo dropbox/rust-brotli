@@ -973,21 +973,29 @@ fn InitializeH54<AllocU32: alloc::Allocator<u32>>(
     }
 }
 
-fn InitializeH9<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>>(
-    m16: &mut Alloc,
+fn try_initialize_h9<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>>(
+    alloc: &mut Alloc,
     params: &BrotliEncoderParams,
-) -> H9<Alloc> {
-    H9 {
+) -> Option<H9<Alloc>> {
+    let num = try_allocate::<u16, _>(alloc, 1 << H9_BUCKET_BITS)?;
+    let buckets = match try_allocate::<u32, _>(alloc, H9_BLOCK_SIZE << H9_BUCKET_BITS) {
+        Some(buckets) => buckets,
+        None => {
+            <Alloc as Allocator<u16>>::free_cell(alloc, num);
+            return None;
+        }
+    };
+    Some(H9 {
         dict_search_stats_: Struct1 {
             params: params.hasher,
             is_prepared_: 1,
             dict_num_lookups: 0,
             dict_num_matches: 0,
         },
-        num_: allocate::<u16, _>(m16, 1 << H9_BUCKET_BITS),
-        buckets_: allocate::<u32, _>(m16, H9_BLOCK_SIZE << H9_BUCKET_BITS),
+        num_: num,
+        buckets_: buckets,
         h9_opts: super::backward_references::H9Opts::new(&params.hasher),
-    }
+    })
 }
 
 fn InitializeH5<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>>(
@@ -1093,7 +1101,7 @@ fn BrotliMakeHasher<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>>(
         3 => Some(UnionHasher::H3(InitializeH3(m, params))),
         4 => Some(UnionHasher::H4(InitializeH4(m, params))),
         5 => Some(InitializeH5(m, params)),
-        9 => Some(UnionHasher::H9(InitializeH9(m, params))),
+        9 => try_initialize_h9(m, params).map(UnionHasher::H9),
         10 => try_initialize_h10(m, one_shot, params, ringbuffer_break, input_size)
             .map(UnionHasher::H10),
         54 => Some(UnionHasher::H54(InitializeH54(m, params))),
@@ -1485,7 +1493,14 @@ pub(crate) fn encoder_compress<
             params.q9_5 = true;
             params.quality = 10;
             ChooseHasher(&mut params);
-            s_orig.hasher_ = UnionHasher::H9(InitializeH9(m8, &params));
+            s_orig.hasher_ = match try_initialize_h9(&mut s_orig.m8, &params) {
+                Some(hasher) => UnionHasher::H9(hasher),
+                None => {
+                    *m8 = s_orig.m8;
+                    *encoded_size = 0;
+                    return false;
+                }
+            };
         }
         let mut result: bool;
         {

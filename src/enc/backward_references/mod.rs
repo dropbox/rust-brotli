@@ -2061,18 +2061,33 @@ impl<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>> CloneWithAlloc<Alloc>
         ret
     }
 }
-impl<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>> CloneWithAlloc<Alloc> for H9<Alloc> {
-    fn clone_with_alloc(&self, m: &mut Alloc) -> Self {
+impl<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>> H9<Alloc> {
+    pub(crate) fn try_clone_with_alloc(&self, m: &mut Alloc) -> Option<Self> {
         let mut num = allocate::<u16, _>(m, self.num_.len());
-        num.slice_mut().clone_from_slice(self.num_.slice());
+        if num.len() != self.num_.len() {
+            <Alloc as Allocator<u16>>::free_cell(m, num);
+            return None;
+        }
         let mut buckets = allocate::<u32, _>(m, self.buckets_.len());
-        buckets.slice_mut().clone_from_slice(self.buckets_.slice());
-        H9::<Alloc> {
+        if buckets.len() != self.buckets_.len() {
+            <Alloc as Allocator<u32>>::free_cell(m, buckets);
+            <Alloc as Allocator<u16>>::free_cell(m, num);
+            return None;
+        }
+        num.slice_mut().copy_from_slice(self.num_.slice());
+        buckets.slice_mut().copy_from_slice(self.buckets_.slice());
+        Some(Self {
             num_: num,
             buckets_: buckets,
             dict_search_stats_: self.dict_search_stats_.clone(),
             h9_opts: self.h9_opts,
-        }
+        })
+    }
+}
+impl<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>> CloneWithAlloc<Alloc> for H9<Alloc> {
+    fn clone_with_alloc(&self, m: &mut Alloc) -> Self {
+        self.try_clone_with_alloc(m)
+            .expect("failed to allocate H9 hasher clone")
     }
 }
 impl<
