@@ -25,7 +25,7 @@ use std::env;
 use std::fs::File;
 use std::io::{self, Error, ErrorKind, Read, Seek, SeekFrom, Write};
 
-use alloc_no_stdlib::{Allocator, SliceWrapper, SliceWrapperMut};
+use alloc_no_stdlib::{SliceWrapper, SliceWrapperMut};
 use brotli::enc::backward_references::BrotliEncoderMode;
 use brotli::enc::threading::{
     BrotliEncoderThreadError, CompressMulti, CompressionThreadResult, Owned, SendAlloc,
@@ -34,7 +34,7 @@ use brotli::enc::{
     compress_worker_pool, new_work_pool, BrotliEncoderMaxCompressedSizeMulti, BrotliEncoderParams,
     UnionHasher, WorkerPool,
 };
-use brotli::CustomRead;
+use brotli::{CheckedAllocator, CustomRead};
 
 const MAX_THREADS: usize = 16;
 
@@ -197,15 +197,19 @@ where
     InputType: Read,
     OutputType: Write,
 {
-    let mut alloc_u8 = HeapAllocator::default();
-    let mut input_buffer = alloc_u8.alloc_cell(buffer_size);
-    let mut output_buffer = alloc_u8.alloc_cell(buffer_size);
+    let mut alloc_u8 = CheckedAllocator(HeapAllocator::default());
+    let mut input_buffer = alloc_u8
+        .try_alloc_cell::<u8>(buffer_size)
+        .ok_or(ErrorKind::OutOfMemory)?;
+    let mut output_buffer = alloc_u8
+        .try_alloc_cell::<u8>(buffer_size)
+        .ok_or(ErrorKind::OutOfMemory)?;
     brotli::BrotliDecompressCustomIoCustomDict(
         &mut IoReaderWrapper::<InputType>(r),
         &mut IoWriterWrapper::<OutputType>(w),
         input_buffer.slice_mut(),
         output_buffer.slice_mut(),
-        alloc_u8,
+        alloc_u8.0,
         HeapAllocator::default(),
         HeapAllocator::default(),
         custom_dictionary,
@@ -225,7 +229,7 @@ const PR_SET_SECCOMP: i32 = 22;
 const SECCOMP_MODE_STRICT: u32 = 1;
 
 #[cfg(feature = "seccomp")]
-use alloc_no_stdlib::{bzero, AllocatedStackMemory, StackAllocator};
+use alloc_no_stdlib::{bzero, AllocatedStackMemory, Allocator, StackAllocator};
 #[cfg(feature = "seccomp")]
 use brotli::HuffmanCode;
 
@@ -254,19 +258,26 @@ where
     let u32_buffer = unsafe { define_allocator_memory_pool!(4, u32, [0; 16384], calloc) };
     let hc_buffer =
         unsafe { define_allocator_memory_pool!(4, HuffmanCode, [0; 1024 * 1024 * 16], calloc) };
-    let mut alloc_u8 = CallocAllocatedFreelist::<u8>::new_allocator(u8_buffer.data, bzero);
+    let mut alloc_u8 =
+        CheckedAllocator(CallocAllocatedFreelist::<u8>::new_allocator(u8_buffer.data, bzero));
     let alloc_u32 = CallocAllocatedFreelist::<u32>::new_allocator(u32_buffer.data, bzero);
     let alloc_hc = CallocAllocatedFreelist::<HuffmanCode>::new_allocator(hc_buffer.data, bzero);
     let ret = unsafe { prctl(PR_SET_SECCOMP, SECCOMP_MODE_STRICT) };
     if ret != 0 {
         panic!("Unable to activate seccomp");
     }
+    let mut input_buffer = alloc_u8
+        .try_alloc_cell(buffer_size)
+        .ok_or(ErrorKind::OutOfMemory)?;
+    let mut output_buffer = alloc_u8
+        .try_alloc_cell(buffer_size)
+        .ok_or(ErrorKind::OutOfMemory)?;
     match brotli::BrotliDecompressCustomIo(
         &mut IoReaderWrapper::<InputType>(r),
         &mut IoWriterWrapper::<OutputType>(w),
-        &mut alloc_u8.alloc_cell(buffer_size).slice_mut(),
-        &mut alloc_u8.alloc_cell(buffer_size).slice_mut(),
-        alloc_u8,
+        input_buffer.slice_mut(),
+        output_buffer.slice_mut(),
+        alloc_u8.0,
         alloc_u32,
         alloc_hc,
         Error::new(ErrorKind::UnexpectedEof, "Unexpected EOF"),
@@ -412,9 +423,13 @@ where
             return compress_multi(r, w, params, num_threads, None);
         }
     }
-    let mut alloc_u8 = HeapAllocator::default();
-    let mut input_buffer = alloc_u8.alloc_cell(buffer_size);
-    let mut output_buffer = alloc_u8.alloc_cell(buffer_size);
+    let mut alloc_u8 = CheckedAllocator(HeapAllocator::default());
+    let mut input_buffer = alloc_u8
+        .try_alloc_cell::<u8>(buffer_size)
+        .ok_or(ErrorKind::OutOfMemory)?;
+    let mut output_buffer = alloc_u8
+        .try_alloc_cell::<u8>(buffer_size)
+        .ok_or(ErrorKind::OutOfMemory)?;
     let mut log =
         |pm: &mut brotli::interface::PredictionModeContextMap<brotli::InputReferenceMut>,
          data: &mut [brotli::interface::Command<brotli::SliceOffset>],
@@ -464,8 +479,10 @@ pub struct BrotliDecompressor<R: Read>(
 
 impl<R: Read> BrotliDecompressor<R> {
     pub fn new(r: R, buffer_size: usize) -> Self {
-        let mut alloc_u8 = HeapAllocator::default();
-        let buffer = alloc_u8.alloc_cell(buffer_size);
+        let mut alloc_u8 = CheckedAllocator(HeapAllocator::default());
+        let buffer = alloc_u8
+            .try_alloc_cell::<u8>(buffer_size)
+            .expect("failed to allocate Brotli input buffer");
         let alloc_u32 = HeapAllocator::default();
         let alloc_hc = HeapAllocator::default();
         BrotliDecompressor::<R>(brotli::DecompressorCustomIo::<
@@ -478,7 +495,7 @@ impl<R: Read> BrotliDecompressor<R> {
         >::new(
             IntoIoReader::<R>(r),
             buffer,
-            alloc_u8,
+            alloc_u8.0,
             alloc_u32,
             alloc_hc,
             io::Error::new(ErrorKind::InvalidData, "Invalid Data"),

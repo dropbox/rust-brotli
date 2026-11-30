@@ -1,4 +1,4 @@
-use alloc::{Allocator, SliceWrapper};
+use crate::memory::{Allocator, SliceWrapper};
 use core::marker::PhantomData;
 use core::mem;
 #[cfg(feature = "std")]

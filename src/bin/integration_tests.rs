@@ -15,8 +15,8 @@ use std::time::SystemTime;
 
 use brotli::BrotliDecompressStream;
 
-use super::alloc_no_stdlib::{Allocator, SliceWrapper, SliceWrapperMut};
-use super::brotli::{BrotliResult, BrotliState};
+use super::alloc_no_stdlib::{SliceWrapper, SliceWrapperMut};
+use super::brotli::{BrotliResult, BrotliState, CheckedAllocator};
 #[cfg(feature = "std")]
 use super::brotli::{CompressorReader, CompressorWriter};
 #[cfg(feature = "std")]
@@ -124,8 +124,9 @@ where
             HeapAllocator::default(),
             HeapAllocator::default(),
         );
-        let mut input = brotli_state.alloc_u8.alloc_cell(input_buffer_limit);
-        let mut output = brotli_state.alloc_u8.alloc_cell(output_buffer_limit);
+        let mut buffers = CheckedAllocator(brotli_state.alloc_u8);
+        let mut input = buffers.try_alloc_cell::<u8>(input_buffer_limit).unwrap();
+        let mut output = buffers.try_alloc_cell::<u8>(output_buffer_limit).unwrap();
         let mut available_out: usize = output.slice().len();
 
         // let amount = try!(r.read(&mut buf));

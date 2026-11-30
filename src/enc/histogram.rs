@@ -1,8 +1,8 @@
 use core;
 use core::cmp::min;
 
-use super::super::alloc;
-use super::super::alloc::{SliceWrapper, SliceWrapperMut};
+use crate::memory as alloc;
+use crate::memory::{SliceWrapper, SliceWrapperMut};
 use super::block_split::BlockSplit;
 use super::command::Command;
 use super::constants::{

@@ -1,7 +1,7 @@
 use core;
 use core::cmp::min;
 
-use super::super::alloc;
+use crate::memory as alloc;
 use super::backward_references::kHashMul32;
 use super::bit_cost::BitsEntropy;
 use super::brotli_bit_stream::{try_build_and_store_huffman_tree_fast, BrotliStoreHuffmanTree};

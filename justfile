@@ -43,6 +43,11 @@ clippy:
     cd c && cargo clippy -- -D warnings
     cd c && cargo clippy --workspace --all-targets --bins --tests --lib --benches --examples -- -D warnings
 
+# Keep raw allocator calls at the checked allocation and allocator adapter boundaries.
+lint-allocations:
+    cargo clippy --all-targets --features ffi-api,seccomp,validation -- -A clippy::all -D clippy::disallowed_methods
+    cargo clippy --no-default-features --lib --features ffi-api -- -A clippy::all -D clippy::disallowed_methods
+
 # Build and open code documentation
 docs:
     cargo doc --no-deps --open
@@ -75,8 +80,8 @@ sys-info:
 read-msrv:
     cargo metadata --no-deps --format-version 1 | jq -r -e '.packages[] | select(.name == "brotli").rust_version'
 
-# All tests to run for CI (TODO: add clippy)
-ci-test: sys-info (fmt "--check") build test test-doc
+# All tests to run for CI (TODO: add the remaining Clippy lints)
+ci-test: sys-info lint-allocations (fmt "--check") build test test-doc
 
 # All stable tests to run for CI with the earliest supported Rust version. Assumes the Rust version is already set by rustup.
 ci-test-msrv: sys-info build-brotli build-ffi test

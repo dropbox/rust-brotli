@@ -1,6 +1,6 @@
 #[cfg(feature = "std")]
-use alloc::Allocator;
-use alloc::SliceWrapperMut;
+use crate::memory::Allocator;
+use crate::memory::SliceWrapperMut;
 #[cfg(feature = "std")]
 use std::io;
 #[cfg(feature = "std")]
@@ -21,7 +21,7 @@ use super::encode::{
 };
 use super::interface;
 #[cfg(feature = "std")]
-use crate::enc::combined_alloc::allocate;
+use crate::memory::allocate;
 
 #[cfg(feature = "std")]
 pub struct CompressorWriterCustomAlloc<

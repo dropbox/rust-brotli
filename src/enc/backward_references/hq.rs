@@ -1,4 +1,4 @@
-use alloc::{Allocator, SliceWrapper, SliceWrapperMut};
+use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
 use core;
 use core::cmp::{max, min};
 
@@ -10,7 +10,7 @@ use super::{
     fix_unbroken_len, kDistanceCacheIndex, kDistanceCacheOffset, kInvalidMatch, AnyHasher,
     BrotliEncoderParams,
 };
-use crate::enc::combined_alloc::try_allocate;
+use crate::memory::try_alloc_cell;
 use crate::enc::command::{
     combine_length_codes, BrotliDistanceParams, Command, GetCopyLengthCode, GetInsertLengthCode,
     PrefixEncodeCopyDistance,
@@ -209,8 +209,8 @@ impl<AllocF: Allocator<floatX>> ZopfliCostModel<AllocF> {
         } else {
             num_bytes.checked_add(dist.alphabet_size as usize)?
         };
-        let literal_costs = try_allocate(m, literal_count)?;
-        let cost_dist = match try_allocate(m, distance_count) {
+        let literal_costs = try_alloc_cell(m, literal_count)?;
+        let cost_dist = match try_alloc_cell(m, distance_count) {
             Some(memory) => memory,
             None => {
                 m.free_cell(literal_costs);
@@ -1108,7 +1108,7 @@ where
 {
     let max_backward_limit: usize = (1usize << params.lgwin).wrapping_sub(16);
     let node_count = num_bytes.checked_add(1)?;
-    let mut nodes = try_allocate::<ZopfliNode, _>(alloc, node_count)?;
+    let mut nodes = try_alloc_cell::<ZopfliNode, _>(alloc, node_count)?;
     BrotliInitZopfliNodes(nodes.slice_mut(), node_count);
     let path = try_compute_shortest_path(
         alloc,
@@ -1402,8 +1402,8 @@ where
 {
     let max_backward_limit: usize = (1usize << params.lgwin).wrapping_sub(16);
     let mut matches_size = num_bytes.checked_mul(4)?;
-    let mut num_matches = try_allocate::<u32, _>(alloc, num_bytes)?;
-    let mut matches = match try_allocate::<u64, _>(alloc, matches_size) {
+    let mut num_matches = try_alloc_cell::<u32, _>(alloc, num_bytes)?;
+    let mut matches = match try_alloc_cell::<u64, _>(alloc, matches_size) {
         Some(memory) => memory,
         None => {
             <Alloc as Allocator<u32>>::free_cell(alloc, num_matches);
@@ -1446,7 +1446,7 @@ where
                         {
                             new_size = new_size.checked_mul(2)?;
                         }
-                        let mut new_array = try_allocate::<u64, _>(alloc, new_size)?;
+                        let mut new_array = try_alloc_cell::<u64, _>(alloc, new_size)?;
                         if matches_size != 0 {
                             for (dst, src) in new_array
                                 .slice_mut()
@@ -1533,7 +1533,7 @@ where
         }
         let orig_num_commands: usize = *num_commands;
         let node_count = num_bytes.checked_add(1)?;
-        let mut nodes = try_allocate::<ZopfliNode, _>(alloc, node_count)?;
+        let mut nodes = try_alloc_cell::<ZopfliNode, _>(alloc, node_count)?;
         let mut model = match ZopfliCostModel::try_init(alloc, &params.dist, num_bytes) {
             Some(model) => model,
             None => {

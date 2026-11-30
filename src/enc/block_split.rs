@@ -1,6 +1,6 @@
-use super::super::alloc;
-use super::super::alloc::{Allocator, SliceWrapper, SliceWrapperMut};
-use crate::enc::combined_alloc::{alloc_default, try_allocate};
+use crate::memory as alloc;
+use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
+use crate::memory::{alloc_default, try_alloc_cell};
 
 pub struct BlockSplit<Alloc: alloc::Allocator<u8> + alloc::Allocator<u32>> {
     pub num_types: usize,
@@ -56,7 +56,7 @@ fn try_grow<T: Copy, A: Allocator<T>>(
     while new_len < min_len {
         new_len = new_len.checked_mul(2)?;
     }
-    let mut new_buffer = try_allocate::<T, _>(alloc, new_len)?;
+    let mut new_buffer = try_alloc_cell::<T, _>(alloc, new_len)?;
     new_buffer.slice_mut()[..old_len].copy_from_slice(buffer.slice());
     alloc.free_cell(core::mem::replace(buffer, new_buffer));
     Some(())

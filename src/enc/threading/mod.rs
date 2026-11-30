@@ -1,4 +1,4 @@
-use alloc::{Allocator, SliceWrapper, SliceWrapperMut};
+use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
 #[cfg(feature = "std")]
 use core::any;
 use core::marker::PhantomData;
@@ -14,8 +14,8 @@ use super::encode::{
 };
 use super::BrotliAlloc;
 use crate::concat::{BroCatli, BroCatliResult};
-use crate::enc::combined_alloc::{alloc_default, try_allocate};
 use crate::enc::encode::BrotliEncoderStateStruct;
+use crate::memory::{alloc_default, try_alloc_cell, try_copy_slice};
 
 pub type PoisonedThreadError = ();
 
@@ -313,14 +313,7 @@ where
     <Alloc as Allocator<u32>>::AllocatedMemory: Send + Sync,
 {
     let input = if let InternalSendAlloc::A(ref mut alloc, ref _extra) = alloc_per_thread[0].0 {
-        let mut input = try_allocate::<u8, _>(alloc, input_slice.len())
-            .ok_or(BrotliEncoderThreadError::InsufficientOutputSpace)?;
-        if input.len() != input_slice.len() {
-            <Alloc as Allocator<u8>>::free_cell(alloc, input);
-            return Err(BrotliEncoderThreadError::InsufficientOutputSpace);
-        }
-        input.slice_mut().copy_from_slice(input_slice);
-        input
+        try_copy_slice(alloc, input_slice).ok_or(BrotliEncoderThreadError::InsufficientOutputSpace)?
     } else {
         alloc_default::<u8, Alloc>()
     };
@@ -354,7 +347,7 @@ where
 {
     let mut range = get_range(thread_index, num_threads, input_and_params.0.len());
     let out_capacity = BrotliEncoderMaxCompressedSize(range.end - range.start);
-    let mut mem = match try_allocate::<u8, _>(&mut alloc, out_capacity) {
+    let mut mem = match try_alloc_cell::<u8, _>(&mut alloc, out_capacity) {
         Some(mem) => mem,
         None => {
             hasher.free(&mut alloc);

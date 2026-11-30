@@ -15,7 +15,6 @@
 // <-- for debugging, remove xprintln from bit_reader and replace with println
 #[cfg(feature = "std")]
 extern crate std;
-extern crate alloc_no_stdlib as alloc;
 #[cfg(feature = "std")]
 extern crate alloc_stdlib;
 extern crate brotli_decompressor;
@@ -24,8 +23,11 @@ pub mod concat;
 pub mod enc;
 #[cfg(feature = "ffi-api")]
 pub mod ffi;
+pub mod memory;
 
-pub use alloc::{AllocatedStackMemory, Allocator, SliceWrapper, SliceWrapperMut, StackAllocator};
+pub use memory::{
+    AllocatedStackMemory, Allocator, CheckedAllocator, SliceWrapper, SliceWrapperMut, StackAllocator,
+};
 
 #[cfg(feature = "std")]
 pub use alloc_stdlib::HeapAlloc;

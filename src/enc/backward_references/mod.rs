@@ -5,7 +5,8 @@ mod test;
 
 use core::cmp::{max, min};
 
-use super::super::alloc::{Allocator, SliceWrapper, SliceWrapperMut};
+use crate::memory as alloc;
+use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
 use super::command::{BrotliDistanceParams, Command, ComputeDistanceCode};
 use super::dictionary_hash::kStaticDictionaryHash;
 use super::hash_to_binary_tree::{H10Buckets, H10DefaultParams, ZopfliNode, H10};
@@ -14,7 +15,7 @@ use super::static_dict::{
     BROTLI_UNALIGNED_LOAD32, BROTLI_UNALIGNED_LOAD64,
 };
 use super::util::{floatX, Log2FloorNonZero};
-use crate::enc::combined_alloc::try_allocate;
+use crate::memory::try_alloc_cell;
 
 pub static kInvalidMatch: u32 = 0x0fff_ffff;
 static kCutoffTransformsCount: u32 = 10;
@@ -1981,7 +1982,7 @@ fn try_clone_hasher_table<T: Copy, Alloc: Allocator<T>>(
     alloc: &mut Alloc,
     table: &[T],
 ) -> Option<Alloc::AllocatedMemory> {
-    let mut clone = try_allocate(alloc, table.len())?;
+    let mut clone = try_alloc_cell(alloc, table.len())?;
     clone.slice_mut()[..table.len()].copy_from_slice(table);
     Some(clone)
 }

@@ -1,7 +1,7 @@
-use alloc::SliceWrapperMut;
+use crate::memory::SliceWrapperMut;
 use core::cmp::{max, min};
 
-use super::super::alloc::SliceWrapper;
+use crate::memory::SliceWrapper;
 use super::histogram::CostAccessors;
 use super::util::{FastLog2, FastLog2u16};
 use super::vectorization::Mem256i;

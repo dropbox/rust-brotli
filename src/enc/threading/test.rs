@@ -3,7 +3,7 @@
 // Unit tests for the parent `threading` module. These exercise CompressMulti's
 // error-draining behavior
 use super::*;
-use alloc::SliceWrapper;
+use crate::memory::{allocate, SliceWrapper};
 use alloc_stdlib::StandardAlloc;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -32,11 +32,12 @@ impl<T: Clone + Default> Allocator<T> for MissingOutputAllocator {
         if self.allocations == 1 {
             Self::AllocatedMemory::default()
         } else {
-            StandardAlloc::default().alloc_cell(len)
+            allocate::<T, _>(&mut StandardAlloc::default(), len)
         }
     }
 
     fn free_cell(&mut self, memory: Self::AllocatedMemory) {
+        assert!(!memory.slice().is_empty());
         StandardAlloc::default().free_cell(memory);
     }
 }
@@ -92,7 +93,7 @@ impl<T: Clone + Default + 'static> Allocator<T> for ShortAllocator {
         if len != 0 {
             self.live_allocations += 1;
         }
-        StandardAlloc::default().alloc_cell(len)
+        allocate::<T, _>(&mut StandardAlloc::default(), len)
     }
 
     fn free_cell(&mut self, memory: Self::AllocatedMemory) {
@@ -565,7 +566,7 @@ fn std_io_propagates_out_of_memory() {
 
     let mut reader = CompressorReaderCustomAlloc::new(
         &input[..],
-        StandardAlloc::default().alloc_cell(1024),
+        allocate::<u8, _>(&mut StandardAlloc::default(), 1024),
         ShortAllocator::new::<ZopfliNode>(1),
         11,
         10,
@@ -579,7 +580,7 @@ fn std_io_propagates_out_of_memory() {
 
     let mut writer = CompressorWriterCustomAlloc::new(
         Vec::new(),
-        StandardAlloc::default().alloc_cell(1024),
+        allocate::<u8, _>(&mut StandardAlloc::default(), 1024),
         ShortAllocator::new::<ZopfliNode>(1),
         11,
         10,

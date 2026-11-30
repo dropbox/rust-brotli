@@ -3,14 +3,14 @@ use core::cmp::min;
 #[cfg(feature = "simd")]
 use core::simd::prelude::SimdPartialOrd;
 
-use super::super::alloc;
-use super::super::alloc::{Allocator, SliceWrapper, SliceWrapperMut};
+use crate::memory as alloc;
+use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
 use super::backward_references::BrotliEncoderParams;
 use super::input_pair::{InputPair, InputReference, InputReferenceMut};
 use super::ir_interpret::{push_base, IRInterpreter};
 use super::util::{floatX, FastLog2u16};
 use super::{find_stride, interface, s16, v8};
-use crate::enc::combined_alloc::{alloc_default, alloc_if};
+use crate::memory::{alloc_default, alloc_if};
 
 // the high nibble, followed by the low nibbles
 pub const CONTEXT_MAP_PRIOR_SIZE: usize = 256 * 17;
@@ -444,8 +444,6 @@ impl<'a, Alloc: alloc::Allocator<s16> + alloc::Allocator<u32> + alloc::Allocator
                 alloc_if::<s16, _>(do_alloc, alloc, STRIDE_PRIOR_SIZE),
                 alloc_if::<s16, _>(do_alloc, alloc, STRIDE_PRIOR_SIZE),
                 alloc_if::<s16, _>(do_alloc, alloc, STRIDE_PRIOR_SIZE),
-                /*if do_alloc {m16x16.alloc_cell(STRIDE_PRIOR_SIZE)} else {
-                Alloc16x16::AllocatedMemory::default()},*/
             ],
             adv_priors: alloc_if::<s16, _>(do_alloc, alloc, ADV_PRIOR_SIZE),
             _stride_pyramid_leaves: stride,

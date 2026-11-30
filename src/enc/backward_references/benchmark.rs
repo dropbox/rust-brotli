@@ -6,6 +6,7 @@ extern crate test;
 use alloc_stdlib::StandardAlloc;
 
 use super::*;
+use crate::memory::allocate;
 
 static RANDOM_THEN_UNICODE: &'static [u8] = include_bytes!("../../../testdata/random_then_unicode");
 static FINALIZE_DATA: &'static [u8] = &[
@@ -31,9 +32,9 @@ fn make_generic_hasher() -> AdvHasher<H5Sub, StandardAlloc> {
     let mut alloc = StandardAlloc::default();
 
     AdvHasher::<H5Sub, StandardAlloc> {
-        buckets: alloc.alloc_cell((bucket_size * block_size) as usize),
+        buckets: allocate::<u32, _>(&mut alloc, (bucket_size * block_size) as usize),
         h9_opts: H9Opts::new(&params_hasher),
-        num: alloc.alloc_cell(bucket_size as usize),
+        num: allocate::<u16, _>(&mut alloc, bucket_size as usize),
         GetHasherCommon: Struct1 {
             params: params_hasher,
             is_prepared_: 1,
@@ -62,9 +63,9 @@ fn make_specialized_hasher() -> AdvHasher<HQ7Sub, StandardAlloc> {
     let mut alloc = StandardAlloc::default();
 
     AdvHasher::<HQ7Sub, StandardAlloc> {
-        buckets: alloc.alloc_cell((bucket_size * block_size) as usize),
+        buckets: allocate::<u32, _>(&mut alloc, (bucket_size * block_size) as usize),
         h9_opts: H9Opts::new(&params_hasher),
-        num: alloc.alloc_cell(bucket_size as usize),
+        num: allocate::<u16, _>(&mut alloc, bucket_size as usize),
         GetHasherCommon: Struct1 {
             params: params_hasher,
             is_prepared_: 1,

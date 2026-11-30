@@ -1,9 +1,9 @@
-use alloc::Allocator;
+use crate::memory::Allocator;
 use core;
 use core::cmp::{max, min};
 
-use super::super::alloc;
-use super::super::alloc::{SliceWrapper, SliceWrapperMut};
+use crate::memory as alloc;
+use crate::memory::{SliceWrapper, SliceWrapperMut};
 use super::backward_references::{
     try_create_backward_references, AdvHashSpecialization, AdvHasher, AnyHasher, BasicHasher,
     BrotliEncoderMode, BrotliEncoderParams, BrotliHasherParams, H2Sub, H3Sub, H4Sub, H54Sub, H5Sub,
@@ -36,7 +36,7 @@ use super::metablock::{
 pub use super::parameters::BrotliEncoderParameter;
 use super::static_dict::{kNumDistanceCacheEntries, BrotliGetDictionary};
 use super::util::{floatX, Log2FloorNonZero};
-use crate::enc::combined_alloc::{alloc_default, try_allocate};
+use crate::memory::{alloc_default, try_alloc_cell};
 use crate::enc::input_pair::InputReferenceMut;
 use crate::enc::utf8_util::is_mostly_utf8;
 
@@ -719,7 +719,7 @@ fn try_init_ring_buffer<AllocU8: alloc::Allocator<u8>>(
     static kSlackForEightByteHashingEverywhere: usize = 7usize;
     let allocation_size =
         ((2u32).wrapping_add(buflen) as usize).wrapping_add(kSlackForEightByteHashingEverywhere);
-    let mut new_data = try_allocate(m, allocation_size)?;
+    let mut new_data = try_alloc_cell(m, allocation_size)?;
     if !rb.data_mo.slice().is_empty() {
         let lim: usize = ((2u32).wrapping_add(rb.cur_size_) as usize)
             .wrapping_add(kSlackForEightByteHashingEverywhere);
@@ -916,7 +916,7 @@ fn try_initialize_h2<AllocU32: alloc::Allocator<u32>>(
             dict_num_matches: 0,
         },
         buckets_: H2Sub {
-            buckets_: try_allocate(m32, 65537 + 8)?,
+            buckets_: try_alloc_cell(m32, 65537 + 8)?,
         },
         h9_opts: super::backward_references::H9Opts::new(&params.hasher),
     })
@@ -933,7 +933,7 @@ fn try_initialize_h3<AllocU32: alloc::Allocator<u32>>(
             dict_num_matches: 0,
         },
         buckets_: H3Sub {
-            buckets_: try_allocate(m32, 65538 + 8)?,
+            buckets_: try_alloc_cell(m32, 65538 + 8)?,
         },
         h9_opts: super::backward_references::H9Opts::new(&params.hasher),
     })
@@ -950,7 +950,7 @@ fn try_initialize_h4<AllocU32: alloc::Allocator<u32>>(
             dict_num_matches: 0,
         },
         buckets_: H4Sub {
-            buckets_: try_allocate(m32, 131072 + 8)?,
+            buckets_: try_alloc_cell(m32, 131072 + 8)?,
         },
         h9_opts: super::backward_references::H9Opts::new(&params.hasher),
     })
@@ -967,7 +967,7 @@ fn try_initialize_h54<AllocU32: alloc::Allocator<u32>>(
             dict_num_matches: 0,
         },
         buckets_: H54Sub {
-            buckets_: try_allocate(m32, 1048580 + 8)?,
+            buckets_: try_alloc_cell(m32, 1048580 + 8)?,
         },
         h9_opts: super::backward_references::H9Opts::new(&params.hasher),
     })
@@ -977,8 +977,8 @@ fn try_initialize_h9<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>>(
     alloc: &mut Alloc,
     params: &BrotliEncoderParams,
 ) -> Option<H9<Alloc>> {
-    let num = try_allocate::<u16, _>(alloc, 1 << H9_BUCKET_BITS)?;
-    let buckets = match try_allocate::<u32, _>(alloc, H9_BLOCK_SIZE << H9_BUCKET_BITS) {
+    let num = try_alloc_cell::<u16, _>(alloc, 1 << H9_BUCKET_BITS)?;
+    let buckets = match try_alloc_cell::<u32, _>(alloc, H9_BLOCK_SIZE << H9_BUCKET_BITS) {
         Some(buckets) => buckets,
         None => {
             <Alloc as Allocator<u16>>::free_cell(alloc, num);
@@ -1006,8 +1006,8 @@ fn try_allocate_advanced_hasher_tables<Alloc: Allocator<u16> + Allocator<u32>>(
     <Alloc as Allocator<u32>>::AllocatedMemory,
     <Alloc as Allocator<u16>>::AllocatedMemory,
 )> {
-    let buckets = try_allocate::<u32, _>(alloc, bucket_size * block_size)?;
-    match try_allocate::<u16, _>(alloc, bucket_size) {
+    let buckets = try_alloc_cell::<u32, _>(alloc, bucket_size * block_size)?;
+    match try_alloc_cell::<u16, _>(alloc, bucket_size) {
         Some(num) => Some((buckets, num)),
         None => {
             <Alloc as Allocator<u32>>::free_cell(alloc, buckets);
@@ -1675,7 +1675,7 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
         if self.storage_size_ < size {
             <Alloc as Allocator<u8>>::free_cell(&mut self.m8, core::mem::take(&mut self.storage_));
             self.storage_size_ = 0;
-            self.storage_ = match try_allocate::<u8, _>(&mut self.m8, size) {
+            self.storage_ = match try_alloc_cell::<u8, _>(&mut self.m8, size) {
                 Some(storage) => storage,
                 None => {
                     self.allocation_failed = true;
@@ -1735,7 +1735,7 @@ fn try_get_hash_table<'a, AllocI32: alloc::Allocator<i32>>(
     } else {
         if htsize > large_table_.slice().len() {
             mi32.free_cell(core::mem::take(large_table_));
-            *large_table_ = try_allocate(mi32, htsize)?;
+            *large_table_ = try_alloc_cell(mi32, htsize)?;
         }
         table = large_table_.slice_mut();
     }
@@ -1753,8 +1753,8 @@ fn try_allocate_two_pass_buffers<Alloc: Allocator<u32> + Allocator<u8>>(
     <Alloc as Allocator<u32>>::AllocatedMemory,
     <Alloc as Allocator<u8>>::AllocatedMemory,
 )> {
-    let commands = try_allocate::<u32, _>(alloc, len)?;
-    match try_allocate::<u8, _>(alloc, len) {
+    let commands = try_alloc_cell::<u32, _>(alloc, len)?;
+    match try_alloc_cell::<u8, _>(alloc, len) {
         Some(literals) => Some((commands, literals)),
         None => {
             <Alloc as Allocator<u32>>::free_cell(alloc, commands);
@@ -2497,7 +2497,7 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
                 .wrapping_add(1);
             if newsize > self.cmd_alloc_size_ {
                 newsize = newsize.wrapping_add(bytes.wrapping_div(4).wrapping_add(16) as usize);
-                let mut new_commands = match try_allocate::<Command, _>(&mut self.m8, newsize) {
+                let mut new_commands = match try_alloc_cell::<Command, _>(&mut self.m8, newsize) {
                     Some(commands) => commands,
                     None => {
                         self.allocation_failed = true;

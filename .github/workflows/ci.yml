@@ -29,6 +29,8 @@ jobs:
         if: github.event_name != 'release' && github.event_name != 'workflow_dispatch'
       - name: Install nightly toolchain
         run: rustup toolchain install nightly
+      - name: Install Clippy for the allocation lint
+        run: rustup component add clippy
       - name: Run `just ci-test` to lint, build, and test everything
         run: just ci-test
       - name: Check if changes break public API and need a new version. Use `just semver-checks` to run locally.

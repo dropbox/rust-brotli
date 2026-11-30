@@ -43,7 +43,7 @@ mod weights;
 pub mod worker_pool;
 pub mod writer;
 
-pub use alloc::{AllocatedStackMemory, Allocator, SliceWrapper, SliceWrapperMut, StackAllocator};
+pub use crate::memory::{AllocatedStackMemory, Allocator, SliceWrapper, SliceWrapperMut, StackAllocator};
 #[cfg(feature = "std")]
 use std::io;
 #[cfg(feature = "std")]

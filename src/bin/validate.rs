@@ -2,9 +2,9 @@
 use core;
 use std::io::{self, Error, ErrorKind, Read, Write};
 
-use alloc_no_stdlib::{Allocator, SliceWrapper};
+use alloc_no_stdlib::SliceWrapper;
 use brotli::enc::BrotliEncoderParams;
-use brotli::{CustomWrite, DecompressorWriterCustomIo};
+use brotli::{CheckedAllocator, CustomWrite, DecompressorWriterCustomIo};
 #[cfg(feature = "validation")]
 use sha2::{Digest, Sha256};
 
@@ -134,8 +134,10 @@ pub fn compress_validate<InputType: Read, OutputType: Write>(
     custom_dictionary: Rebox<u8>,
     num_threads: usize,
 ) -> Result<(), io::Error> {
-    let mut m8 = HeapAllocator::default();
-    let buffer = m8.alloc_cell(buffer_size);
+    let mut m8 = CheckedAllocator(HeapAllocator::default());
+    let buffer = m8
+        .try_alloc_cell::<u8>(buffer_size)
+        .ok_or(ErrorKind::OutOfMemory)?;
     // FIXME: could reuse the dictionary to seed the compressor, but that violates the abstraction right now
     // also dictionaries are not very popular since they are mostly an internal concept, given their deprecation in
     // the standard brotli spec
@@ -150,7 +152,7 @@ pub fn compress_validate<InputType: Read, OutputType: Write>(
             DecompressAndValidate(DecompressorWriterCustomIo::new_with_custom_dictionary(
                 IoWriterWrapper(&mut sha_writer),
                 buffer,
-                m8,
+                m8.0,
                 HeapAllocator::default(),
                 HeapAllocator::default(),
                 custom_dictionary,

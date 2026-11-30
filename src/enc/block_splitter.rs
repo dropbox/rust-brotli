@@ -3,7 +3,8 @@ use core::cmp::{max, min};
 #[cfg(feature = "simd")]
 use core::simd::prelude::{SimdFloat, SimdPartialOrd};
 
-use super::super::alloc::{Allocator, SliceWrapper, SliceWrapperMut};
+use crate::memory as alloc;
+use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
 use super::backward_references::BrotliEncoderParams;
 use super::bit_cost::BrotliPopulationCost;
 use super::block_split::BlockSplit;
@@ -15,7 +16,7 @@ use super::histogram::{
 };
 use super::util::FastLog2;
 use super::vectorization::{sum8i, v256, v256i, Mem256f};
-use crate::enc::combined_alloc::{alloc_default, try_allocate};
+use crate::memory::{alloc_default, try_alloc_cell};
 use crate::enc::floatX;
 
 static kMaxLiteralHistograms: usize = 100usize;
@@ -426,22 +427,22 @@ where
     let mut clusters = alloc_default::<u32, Alloc>();
     let mut new_index = alloc_default::<u32, Alloc>();
     let result = (|| {
-        histogram_symbols = try_allocate::<u32, _>(alloc, num_blocks)?;
-        block_lengths = try_allocate::<u32, _>(alloc, num_blocks)?;
+        histogram_symbols = try_alloc_cell::<u32, _>(alloc, num_blocks)?;
+        block_lengths = try_alloc_cell::<u32, _>(alloc, num_blocks)?;
         let expected_num_clusters: usize = (16usize)
             .wrapping_mul(num_blocks.wrapping_add(64).wrapping_sub(1))
             .wrapping_div(64);
         let mut all_histograms_size: usize = 0usize;
         let mut all_histograms_capacity: usize = expected_num_clusters;
-        all_histograms = try_allocate::<HistogramType, _>(alloc, all_histograms_capacity)?;
+        all_histograms = try_alloc_cell::<HistogramType, _>(alloc, all_histograms_capacity)?;
         let mut cluster_size_size: usize = 0usize;
         let mut cluster_size_capacity: usize = expected_num_clusters;
-        cluster_size = try_allocate::<u32, _>(alloc, cluster_size_capacity)?;
+        cluster_size = try_alloc_cell::<u32, _>(alloc, cluster_size_capacity)?;
         let mut num_clusters: usize = 0usize;
-        histograms = try_allocate::<HistogramType, _>(alloc, min(num_blocks, 64))?;
+        histograms = try_alloc_cell::<HistogramType, _>(alloc, min(num_blocks, 64))?;
         let mut max_num_pairs: usize = (64i32 * 64i32 / 2i32) as usize;
         let pairs_capacity: usize = max_num_pairs.wrapping_add(1);
-        pairs = try_allocate::<HistogramPair, _>(alloc, pairs_capacity)?;
+        pairs = try_alloc_cell::<HistogramPair, _>(alloc, pairs_capacity)?;
         let mut pos: usize = 0usize;
 
         static kInvalidIndex: u32 = u32::MAX;
@@ -513,7 +514,7 @@ where
                         while _new_size < all_histograms_size.wrapping_add(num_new_clusters) {
                             _new_size = _new_size.wrapping_mul(2);
                         }
-                        let mut new_array = try_allocate::<HistogramType, _>(alloc, _new_size)?;
+                        let mut new_array = try_alloc_cell::<HistogramType, _>(alloc, _new_size)?;
                         new_array.slice_mut()[..all_histograms_capacity]
                             .clone_from_slice(&all_histograms.slice()[..all_histograms_capacity]);
                         <Alloc as Allocator<HistogramType>>::free_cell(
@@ -533,7 +534,7 @@ where
                         while _new_size < cluster_size_size.wrapping_add(num_new_clusters) {
                             _new_size = _new_size.wrapping_mul(2);
                         }
-                        let mut new_array = try_allocate::<u32, _>(alloc, _new_size)?;
+                        let mut new_array = try_alloc_cell::<u32, _>(alloc, _new_size)?;
                         new_array.slice_mut()[..cluster_size_capacity]
                             .clone_from_slice(&cluster_size.slice()[..cluster_size_capacity]);
                         <Alloc as Allocator<u32>>::free_cell(
@@ -565,13 +566,13 @@ where
             num_clusters.wrapping_div(2).wrapping_mul(num_clusters),
         );
         if pairs_capacity < max_num_pairs.wrapping_add(1) {
-            let new_cell = try_allocate::<HistogramPair, _>(alloc, max_num_pairs.wrapping_add(1))?;
+            let new_cell = try_alloc_cell::<HistogramPair, _>(alloc, max_num_pairs.wrapping_add(1))?;
             <Alloc as Allocator<HistogramPair>>::free_cell(
                 alloc,
                 core::mem::replace(&mut pairs, new_cell),
             );
         }
-        clusters = try_allocate::<u32, _>(alloc, num_clusters)?;
+        clusters = try_alloc_cell::<u32, _>(alloc, num_clusters)?;
         i = 0usize;
         for item in clusters.slice_mut()[..num_clusters].iter_mut() {
             *item = i as u32;
@@ -592,7 +593,7 @@ where
         <Alloc as Allocator<HistogramPair>>::free_cell(alloc, core::mem::take(&mut pairs));
         <Alloc as Allocator<u32>>::free_cell(alloc, core::mem::take(&mut cluster_size));
 
-        new_index = try_allocate::<u32, _>(alloc, num_clusters)?;
+        new_index = try_alloc_cell::<u32, _>(alloc, num_clusters)?;
         for item in new_index.slice_mut().iter_mut() {
             *item = kInvalidIndex;
         }
@@ -715,7 +716,7 @@ where
         split.num_blocks = split.num_blocks.wrapping_add(1);
         return Some(());
     }
-    let mut histograms = try_allocate::<HistogramType, _>(alloc, num_histograms)?;
+    let mut histograms = try_alloc_cell::<HistogramType, _>(alloc, num_histograms)?;
 
     InitialEntropyCodes(
         data,
@@ -738,11 +739,11 @@ where
     let mut new_id = alloc_default::<u16, Alloc>();
     let num_blocks = (|| {
         let bitmaplen = (num_histograms + 7) >> 3;
-        block_ids = try_allocate::<u8, _>(alloc, length)?;
-        insert_cost = try_allocate::<floatX, _>(alloc, data_size * num_histograms)?;
-        cost = try_allocate::<Mem256f, _>(alloc, bitmaplen)?;
-        switch_signal = try_allocate::<u8, _>(alloc, length.checked_mul(bitmaplen)?)?;
-        new_id = try_allocate::<u16, _>(alloc, num_histograms)?;
+        block_ids = try_alloc_cell::<u8, _>(alloc, length)?;
+        insert_cost = try_alloc_cell::<floatX, _>(alloc, data_size * num_histograms)?;
+        cost = try_alloc_cell::<Mem256f, _>(alloc, bitmaplen)?;
+        switch_signal = try_alloc_cell::<u8, _>(alloc, length.checked_mul(bitmaplen)?)?;
+        new_id = try_alloc_cell::<u16, _>(alloc, num_histograms)?;
 
         let mut num_blocks: usize = 0usize;
         let iters: usize = (if params.quality <= 11 { 3i32 } else { 10i32 }) as usize;
@@ -868,7 +869,7 @@ pub(crate) fn try_split_block<
                             i, cmd.insert_len_, cmd.copy_len_, cmd.dist_extra_, cmd.cmd_prefix_, cmd.dist_prefix_);
         }*/
         let literals_count: usize = CountLiterals(cmds, num_commands);
-        let mut literals = try_allocate::<u8, _>(alloc, literals_count)?;
+        let mut literals = try_alloc_cell::<u8, _>(alloc, literals_count)?;
         CopyLiteralsToByteArray(cmds, num_commands, data, pos, mask, literals.slice_mut());
         let result = SplitByteVector::<HistogramLiteral, Alloc, u8>(
             alloc,
@@ -886,7 +887,7 @@ pub(crate) fn try_split_block<
         result?;
     }
     {
-        let mut insert_and_copy_codes = try_allocate::<u16, _>(alloc, num_commands)?;
+        let mut insert_and_copy_codes = try_alloc_cell::<u16, _>(alloc, num_commands)?;
         for i in 0..min(num_commands, cmds.len()) {
             insert_and_copy_codes.slice_mut()[i] = (cmds[i]).cmd_prefix_;
         }
@@ -906,7 +907,7 @@ pub(crate) fn try_split_block<
         result?;
     }
     {
-        let mut distance_prefixes = try_allocate::<u16, _>(alloc, num_commands)?;
+        let mut distance_prefixes = try_alloc_cell::<u16, _>(alloc, num_commands)?;
         let mut j: usize = 0usize;
         for i in 0usize..num_commands {
             let cmd = &cmds[i];
