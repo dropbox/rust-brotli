@@ -8,7 +8,7 @@ use super::histogram::{
     CostAccessors, HistogramAddHistogram, HistogramClear, HistogramSelfAddHistogram,
 };
 use super::util::FastLog2;
-use crate::enc::combined_alloc::{alloc_or_default, allocate};
+use crate::enc::combined_alloc::{alloc_default, try_allocate};
 
 #[derive(Clone, Copy)]
 pub struct HistogramPair {
@@ -322,10 +322,22 @@ pub fn BrotliHistogramReindex<
     symbols: &mut [u32],
     length: usize,
 ) -> usize {
+    try_histogram_reindex(alloc, out, symbols, length)
+        .expect("failed to allocate histogram reindexing buffers")
+}
+
+fn try_histogram_reindex<
+    HistogramType: SliceWrapperMut<u32> + SliceWrapper<u32> + CostAccessors + Clone,
+    Alloc: alloc::Allocator<u32> + alloc::Allocator<HistogramType>,
+>(
+    alloc: &mut Alloc,
+    out: &mut [HistogramType],
+    symbols: &mut [u32],
+    length: usize,
+) -> Option<usize> {
     static kInvalidIndex: u32 = u32::MAX;
-    let mut new_index = alloc_or_default::<u32, _>(alloc, length);
+    let mut new_index = try_allocate::<u32, _>(alloc, length)?;
     let mut next_index: u32;
-    let mut tmp: <Alloc as Allocator<HistogramType>>::AllocatedMemory;
     for i in 0usize..length {
         new_index.slice_mut()[i] = kInvalidIndex;
     }
@@ -336,7 +348,13 @@ pub fn BrotliHistogramReindex<
             next_index = next_index.wrapping_add(1);
         }
     }
-    tmp = alloc_or_default::<HistogramType, _>(alloc, next_index as usize);
+    let mut tmp = match try_allocate::<HistogramType, _>(alloc, next_index as usize) {
+        Some(tmp) => tmp,
+        None => {
+            <Alloc as Allocator<u32>>::free_cell(alloc, new_index);
+            return None;
+        }
+    };
     next_index = 0u32;
     for i in 0usize..length {
         if new_index.slice()[(symbols[i] as usize)] == next_index {
@@ -354,7 +372,7 @@ pub fn BrotliHistogramReindex<
     {
         <Alloc as Allocator<HistogramType>>::free_cell(alloc, tmp)
     }
-    next_index as usize
+    Some(next_index as usize)
 }
 
 pub fn BrotliClusterHistograms<
@@ -370,98 +388,134 @@ pub fn BrotliClusterHistograms<
     out_size: &mut usize,
     histogram_symbols: &mut [u32],
 ) {
-    let mut cluster_size = alloc_or_default::<u32, Alloc>(alloc, in_size);
-    let mut clusters = alloc_or_default::<u32, Alloc>(alloc, in_size);
-    let mut num_clusters: usize = 0usize;
-    let max_input_histograms: usize = 64usize;
-    let pairs_capacity: usize = max_input_histograms
-        .wrapping_mul(max_input_histograms)
-        .wrapping_div(2);
-    let mut pairs = allocate::<HistogramPair, _>(alloc, pairs_capacity.wrapping_add(1));
-    let mut i: usize;
-    for i in 0usize..in_size {
-        cluster_size.slice_mut()[i] = 1u32;
-    }
-    for i in 0usize..in_size {
-        out[i] = inp[i].clone();
-        (out[i]).set_bit_cost(BrotliPopulationCost(&inp[i], scratch_space));
-        histogram_symbols[i] = i as u32;
-    }
-    i = 0usize;
-    while i < in_size {
-        {
-            let num_to_combine: usize = min(in_size.wrapping_sub(i), max_input_histograms);
-
-            for j in 0usize..num_to_combine {
-                clusters.slice_mut()[num_clusters.wrapping_add(j)] = i.wrapping_add(j) as u32;
-            }
-            let num_new_clusters: usize = BrotliHistogramCombine(
-                out,
-                cluster_size.slice_mut(),
-                &mut histogram_symbols[i..],
-                &mut clusters.slice_mut()[num_clusters..],
-                pairs.slice_mut(),
-                num_to_combine,
-                num_to_combine,
-                max_histograms,
-                pairs_capacity,
-                scratch_space,
-            );
-            num_clusters = num_clusters.wrapping_add(num_new_clusters);
-        }
-        i = i.wrapping_add(max_input_histograms);
-    }
-    {
-        let max_num_pairs: usize = min(
-            (64usize).wrapping_mul(num_clusters),
-            num_clusters.wrapping_div(2).wrapping_mul(num_clusters),
-        );
-        {
-            if pairs_capacity < max_num_pairs.wrapping_add(1) {
-                let mut _new_size: usize = if pairs_capacity == 0usize {
-                    max_num_pairs.wrapping_add(1)
-                } else {
-                    pairs_capacity
-                };
-                let mut new_array: <Alloc as Allocator<HistogramPair>>::AllocatedMemory;
-                while _new_size < max_num_pairs.wrapping_add(1) {
-                    _new_size = _new_size.wrapping_mul(2);
-                }
-                new_array = alloc_or_default::<HistogramPair, _>(alloc, _new_size);
-                new_array.slice_mut()[..pairs_capacity]
-                    .clone_from_slice(&pairs.slice()[..pairs_capacity]);
-                <Alloc as Allocator<HistogramPair>>::free_cell(
-                    alloc,
-                    core::mem::replace(&mut pairs, new_array),
-                );
-            }
-        }
-        num_clusters = BrotliHistogramCombine(
-            out,
-            cluster_size.slice_mut(),
-            histogram_symbols,
-            clusters.slice_mut(),
-            pairs.slice_mut(),
-            num_clusters,
-            in_size,
-            max_histograms,
-            max_num_pairs,
-            scratch_space,
-        );
-    }
-    <Alloc as Allocator<HistogramPair>>::free_cell(alloc, pairs);
-    <Alloc as Allocator<u32>>::free_cell(alloc, cluster_size);
-    BrotliHistogramRemap(
+    try_cluster_histograms(
+        alloc,
         inp,
         in_size,
-        clusters.slice(),
-        num_clusters,
+        max_histograms,
         scratch_space,
         out,
+        out_size,
         histogram_symbols,
-    );
+    )
+    .expect("failed to allocate histogram clustering buffers");
+}
+
+pub(crate) fn try_cluster_histograms<
+    HistogramType: SliceWrapperMut<u32> + SliceWrapper<u32> + CostAccessors + Clone,
+    Alloc: alloc::Allocator<u32> + alloc::Allocator<HistogramPair> + alloc::Allocator<HistogramType>,
+>(
+    alloc: &mut Alloc,
+    inp: &[HistogramType],
+    in_size: usize,
+    max_histograms: usize,
+    scratch_space: &mut HistogramType::i32vec,
+    out: &mut [HistogramType],
+    out_size: &mut usize,
+    histogram_symbols: &mut [u32],
+) -> Option<()> {
+    let mut cluster_size = alloc_default::<u32, Alloc>();
+    let mut clusters = alloc_default::<u32, Alloc>();
+    let mut pairs = alloc_default::<HistogramPair, Alloc>();
+    let num_clusters = (|| {
+        cluster_size = try_allocate::<u32, _>(alloc, in_size)?;
+        clusters = try_allocate::<u32, _>(alloc, in_size)?;
+        let mut num_clusters: usize = 0usize;
+        let max_input_histograms: usize = 64usize;
+        let pairs_capacity: usize = max_input_histograms
+            .wrapping_mul(max_input_histograms)
+            .wrapping_div(2);
+        pairs = try_allocate::<HistogramPair, _>(alloc, pairs_capacity.wrapping_add(1))?;
+        let mut i: usize;
+        for i in 0usize..in_size {
+            cluster_size.slice_mut()[i] = 1u32;
+        }
+        for i in 0usize..in_size {
+            out[i] = inp[i].clone();
+            (out[i]).set_bit_cost(BrotliPopulationCost(&inp[i], scratch_space));
+            histogram_symbols[i] = i as u32;
+        }
+        i = 0usize;
+        while i < in_size {
+            {
+                let num_to_combine: usize = min(in_size.wrapping_sub(i), max_input_histograms);
+
+                for j in 0usize..num_to_combine {
+                    clusters.slice_mut()[num_clusters.wrapping_add(j)] = i.wrapping_add(j) as u32;
+                }
+                let num_new_clusters: usize = BrotliHistogramCombine(
+                    out,
+                    cluster_size.slice_mut(),
+                    &mut histogram_symbols[i..],
+                    &mut clusters.slice_mut()[num_clusters..],
+                    pairs.slice_mut(),
+                    num_to_combine,
+                    num_to_combine,
+                    max_histograms,
+                    pairs_capacity,
+                    scratch_space,
+                );
+                num_clusters = num_clusters.wrapping_add(num_new_clusters);
+            }
+            i = i.wrapping_add(max_input_histograms);
+        }
+        {
+            let max_num_pairs: usize = min(
+                (64usize).wrapping_mul(num_clusters),
+                num_clusters.wrapping_div(2).wrapping_mul(num_clusters),
+            );
+            {
+                if pairs_capacity < max_num_pairs.wrapping_add(1) {
+                    let mut _new_size: usize = if pairs_capacity == 0usize {
+                        max_num_pairs.wrapping_add(1)
+                    } else {
+                        pairs_capacity
+                    };
+                    let mut new_array: <Alloc as Allocator<HistogramPair>>::AllocatedMemory;
+                    while _new_size < max_num_pairs.wrapping_add(1) {
+                        _new_size = _new_size.wrapping_mul(2);
+                    }
+                    new_array = try_allocate::<HistogramPair, _>(alloc, _new_size)?;
+                    new_array.slice_mut()[..pairs_capacity]
+                        .clone_from_slice(&pairs.slice()[..pairs_capacity]);
+                    <Alloc as Allocator<HistogramPair>>::free_cell(
+                        alloc,
+                        core::mem::replace(&mut pairs, new_array),
+                    );
+                }
+            }
+            num_clusters = BrotliHistogramCombine(
+                out,
+                cluster_size.slice_mut(),
+                histogram_symbols,
+                clusters.slice_mut(),
+                pairs.slice_mut(),
+                num_clusters,
+                in_size,
+                max_histograms,
+                max_num_pairs,
+                scratch_space,
+            );
+        }
+        Some(num_clusters)
+    })();
+    <Alloc as Allocator<HistogramPair>>::free_cell(alloc, pairs);
+    <Alloc as Allocator<u32>>::free_cell(alloc, cluster_size);
+    if let Some(num_clusters) = num_clusters {
+        BrotliHistogramRemap(
+            inp,
+            in_size,
+            clusters.slice(),
+            num_clusters,
+            scratch_space,
+            out,
+            histogram_symbols,
+        );
+    }
     <Alloc as Allocator<u32>>::free_cell(alloc, clusters);
-    *out_size = BrotliHistogramReindex(alloc, out, histogram_symbols, in_size);
+    num_clusters?;
+    *out_size = try_histogram_reindex(alloc, out, histogram_symbols, in_size)?;
+    Some(())
 }
 
 /////////// DONE //////////////////////////

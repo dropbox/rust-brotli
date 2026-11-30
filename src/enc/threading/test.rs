@@ -231,6 +231,43 @@ fn compress_multi_rejects_short_block_id_remap_buffer() {
 }
 
 #[test]
+fn compress_part_propagates_meta_block_allocation_failures() {
+    use crate::enc::cluster::HistogramPair;
+    use crate::enc::histogram::{ContextType, HistogramCommand};
+
+    fn check<T: 'static>(quality: i32, input: &'static [u8]) {
+        let input = (
+            TestSlice(input),
+            BrotliEncoderParams {
+                quality,
+                ..Default::default()
+            },
+        );
+        let result = compress_part(
+            UnionHasher::Uninit,
+            0,
+            1,
+            &input,
+            ShortAllocator::new::<T>(1),
+        );
+        assert!(matches!(
+            result.compressed,
+            Err(BrotliEncoderThreadError::InsufficientOutputSpace)
+        ));
+        assert_eq!(result.alloc.matching_allocations, 1);
+        assert_eq!(result.alloc.live_allocations, 0);
+    }
+
+    let alice = &include_bytes!("../../../testdata/alice29.txt")[..8192];
+    check::<HistogramCommand>(4, alice); // Greedy splitter histogram.
+    check::<HistogramPair>(10, alice); // High-quality block clustering scratch.
+    check::<ContextType>(11, alice); // High-quality histogram context modes.
+    // The single run of bytes skips block clustering, so the first pair buffer
+    // is allocated when clustering the histograms for the literal context map.
+    check::<HistogramPair>(11, &[b'a'; 1024]);
+}
+
+#[test]
 fn one_shot_compression_propagates_allocation_failure() {
     use crate::enc::backward_references::BrotliEncoderMode;
     use crate::enc::encode::encoder_compress;

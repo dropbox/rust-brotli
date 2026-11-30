@@ -15,7 +15,7 @@ use super::histogram::{
 };
 use super::util::FastLog2;
 use super::vectorization::{sum8i, v256, v256i, Mem256f};
-use crate::enc::combined_alloc::{alloc_default, allocate, try_allocate};
+use crate::enc::combined_alloc::{alloc_default, try_allocate};
 use crate::enc::floatX;
 
 static kMaxLiteralHistograms: usize = 100usize;
@@ -398,7 +398,7 @@ fn BuildBlockHistograms<
     }
 }
 
-fn ClusterBlocks<
+fn try_cluster_blocks<
     HistogramType: SliceWrapper<u32> + SliceWrapperMut<u32> + CostAccessors + core::default::Default + Clone,
     Alloc: alloc::Allocator<u8>
         + alloc::Allocator<u32>
@@ -413,282 +413,265 @@ fn ClusterBlocks<
     scratch_space: &mut HistogramType::i32vec,
     block_ids: &mut [u8],
     split: &mut BlockSplit<Alloc>,
-) where
+) -> Option<()>
+where
     u64: core::convert::From<IntegerType>,
 {
-    let mut histogram_symbols = allocate::<u32, _>(alloc, num_blocks);
-    let mut block_lengths = allocate::<u32, _>(alloc, num_blocks);
-    let expected_num_clusters: usize = (16usize)
-        .wrapping_mul(num_blocks.wrapping_add(64).wrapping_sub(1))
-        .wrapping_div(64);
-    let mut all_histograms_size: usize = 0usize;
-    let mut all_histograms_capacity: usize = expected_num_clusters;
-    let mut all_histograms = allocate::<HistogramType, _>(alloc, all_histograms_capacity);
-    let mut cluster_size_size: usize = 0usize;
-    let mut cluster_size_capacity: usize = expected_num_clusters;
-    let mut cluster_size = allocate::<u32, _>(alloc, cluster_size_capacity);
-    let mut num_clusters: usize = 0usize;
-    let mut histograms = allocate::<HistogramType, _>(alloc, min(num_blocks, 64));
-    let mut max_num_pairs: usize = (64i32 * 64i32 / 2i32) as usize;
-    let pairs_capacity: usize = max_num_pairs.wrapping_add(1);
-    let mut pairs = allocate::<HistogramPair, _>(alloc, pairs_capacity);
-    let mut pos: usize = 0usize;
-    let mut clusters: <Alloc as Allocator<u32>>::AllocatedMemory;
+    let mut histogram_symbols = alloc_default::<u32, Alloc>();
+    let mut block_lengths = alloc_default::<u32, Alloc>();
+    let mut all_histograms = alloc_default::<HistogramType, Alloc>();
+    let mut cluster_size = alloc_default::<u32, Alloc>();
+    let mut histograms = alloc_default::<HistogramType, Alloc>();
+    let mut pairs = alloc_default::<HistogramPair, Alloc>();
+    let mut clusters = alloc_default::<u32, Alloc>();
+    let mut new_index = alloc_default::<u32, Alloc>();
+    let result = (|| {
+        histogram_symbols = try_allocate::<u32, _>(alloc, num_blocks)?;
+        block_lengths = try_allocate::<u32, _>(alloc, num_blocks)?;
+        let expected_num_clusters: usize = (16usize)
+            .wrapping_mul(num_blocks.wrapping_add(64).wrapping_sub(1))
+            .wrapping_div(64);
+        let mut all_histograms_size: usize = 0usize;
+        let mut all_histograms_capacity: usize = expected_num_clusters;
+        all_histograms = try_allocate::<HistogramType, _>(alloc, all_histograms_capacity)?;
+        let mut cluster_size_size: usize = 0usize;
+        let mut cluster_size_capacity: usize = expected_num_clusters;
+        cluster_size = try_allocate::<u32, _>(alloc, cluster_size_capacity)?;
+        let mut num_clusters: usize = 0usize;
+        histograms = try_allocate::<HistogramType, _>(alloc, min(num_blocks, 64))?;
+        let mut max_num_pairs: usize = (64i32 * 64i32 / 2i32) as usize;
+        let pairs_capacity: usize = max_num_pairs.wrapping_add(1);
+        pairs = try_allocate::<HistogramPair, _>(alloc, pairs_capacity)?;
+        let mut pos: usize = 0usize;
 
-    static kInvalidIndex: u32 = u32::MAX;
-    let mut i: usize;
-    let mut sizes: [u32; 64] = [0; 64];
-    let mut new_clusters: [u32; 64] = [0; 64];
-    let mut symbols: [u32; 64] = [0; 64];
-    let mut remap: [u32; 64] = [0; 64];
-    {
-        let mut block_idx: usize = 0usize;
-        i = 0usize;
-        while i < length {
-            {
+        static kInvalidIndex: u32 = u32::MAX;
+        let mut i: usize;
+        let mut sizes: [u32; 64] = [0; 64];
+        let mut new_clusters: [u32; 64] = [0; 64];
+        let mut symbols: [u32; 64] = [0; 64];
+        let mut remap: [u32; 64] = [0; 64];
+        {
+            let mut block_idx: usize = 0usize;
+            i = 0usize;
+            while i < length {
                 {
-                    let _rhs = 1;
-                    let _lhs = &mut block_lengths.slice_mut()[block_idx];
-                    *_lhs = (*_lhs).wrapping_add(_rhs as u32);
+                    {
+                        let _rhs = 1;
+                        let _lhs = &mut block_lengths.slice_mut()[block_idx];
+                        *_lhs = (*_lhs).wrapping_add(_rhs as u32);
+                    }
+                    if i.wrapping_add(1) == length
+                        || block_ids[i] as i32 != block_ids[i.wrapping_add(1)] as i32
+                    {
+                        block_idx = block_idx.wrapping_add(1);
+                    }
                 }
-                if i.wrapping_add(1) == length
-                    || block_ids[i] as i32 != block_ids[i.wrapping_add(1)] as i32
+                i = i.wrapping_add(1);
+            }
+        }
+        i = 0usize;
+        while i < num_blocks {
+            {
+                let num_to_combine: usize = min(num_blocks.wrapping_sub(i), 64);
+
+                for j in 0usize..num_to_combine {
+                    HistogramClear(&mut histograms.slice_mut()[j]);
+                    for _k in 0usize..block_lengths.slice()[i.wrapping_add(j)] as usize {
+                        HistogramAddItem(
+                            &mut histograms.slice_mut()[j],
+                            u64::from(data[pos].clone()) as usize,
+                        );
+                        pos = pos.wrapping_add(1);
+                    }
+                    let new_cost = BrotliPopulationCost(&histograms.slice()[j], scratch_space);
+                    (histograms.slice_mut()[j]).set_bit_cost(new_cost);
+
+                    new_clusters[j] = j as u32;
+                    symbols[j] = j as u32;
+                    sizes[j] = 1u32;
+                }
+                let num_new_clusters: usize = BrotliHistogramCombine(
+                    histograms.slice_mut(),
+                    &mut sizes[..],
+                    &mut symbols[..],
+                    &mut new_clusters[..],
+                    pairs.slice_mut(),
+                    num_to_combine,
+                    num_to_combine,
+                    64usize,
+                    max_num_pairs,
+                    scratch_space,
+                );
                 {
+                    if all_histograms_capacity < all_histograms_size.wrapping_add(num_new_clusters)
+                    {
+                        let mut _new_size: usize = if all_histograms_capacity == 0usize {
+                            all_histograms_size.wrapping_add(num_new_clusters)
+                        } else {
+                            all_histograms_capacity
+                        };
+                        while _new_size < all_histograms_size.wrapping_add(num_new_clusters) {
+                            _new_size = _new_size.wrapping_mul(2);
+                        }
+                        let mut new_array = try_allocate::<HistogramType, _>(alloc, _new_size)?;
+                        new_array.slice_mut()[..all_histograms_capacity]
+                            .clone_from_slice(&all_histograms.slice()[..all_histograms_capacity]);
+                        <Alloc as Allocator<HistogramType>>::free_cell(
+                            alloc,
+                            core::mem::replace(&mut all_histograms, new_array),
+                        );
+                        all_histograms_capacity = _new_size;
+                    }
+                }
+                {
+                    if cluster_size_capacity < cluster_size_size.wrapping_add(num_new_clusters) {
+                        let mut _new_size: usize = if cluster_size_capacity == 0usize {
+                            cluster_size_size.wrapping_add(num_new_clusters)
+                        } else {
+                            cluster_size_capacity
+                        };
+                        while _new_size < cluster_size_size.wrapping_add(num_new_clusters) {
+                            _new_size = _new_size.wrapping_mul(2);
+                        }
+                        let mut new_array = try_allocate::<u32, _>(alloc, _new_size)?;
+                        new_array.slice_mut()[..cluster_size_capacity]
+                            .clone_from_slice(&cluster_size.slice()[..cluster_size_capacity]);
+                        <Alloc as Allocator<u32>>::free_cell(
+                            alloc,
+                            core::mem::replace(&mut cluster_size, new_array),
+                        );
+                        cluster_size_capacity = _new_size;
+                    }
+                }
+                for j in 0usize..num_new_clusters {
+                    all_histograms.slice_mut()[all_histograms_size] =
+                        histograms.slice()[new_clusters[j] as usize].clone();
+                    all_histograms_size = all_histograms_size.wrapping_add(1);
+                    cluster_size.slice_mut()[cluster_size_size] = sizes[new_clusters[j] as usize];
+                    cluster_size_size = cluster_size_size.wrapping_add(1);
+                    remap[new_clusters[j] as usize] = j as u32;
+                }
+                for j in 0usize..num_to_combine {
+                    histogram_symbols.slice_mut()[i.wrapping_add(j)] =
+                        (num_clusters as u32).wrapping_add(remap[symbols[j] as usize]);
+                }
+                num_clusters = num_clusters.wrapping_add(num_new_clusters);
+            }
+            i = i.wrapping_add(64);
+        }
+        <Alloc as Allocator<HistogramType>>::free_cell(alloc, core::mem::take(&mut histograms));
+        max_num_pairs = min(
+            (64usize).wrapping_mul(num_clusters),
+            num_clusters.wrapping_div(2).wrapping_mul(num_clusters),
+        );
+        if pairs_capacity < max_num_pairs.wrapping_add(1) {
+            let new_cell = try_allocate::<HistogramPair, _>(alloc, max_num_pairs.wrapping_add(1))?;
+            <Alloc as Allocator<HistogramPair>>::free_cell(
+                alloc,
+                core::mem::replace(&mut pairs, new_cell),
+            );
+        }
+        clusters = try_allocate::<u32, _>(alloc, num_clusters)?;
+        i = 0usize;
+        for item in clusters.slice_mut()[..num_clusters].iter_mut() {
+            *item = i as u32;
+            i = i.wrapping_add(1);
+        }
+        let num_final_clusters: usize = BrotliHistogramCombine(
+            all_histograms.slice_mut(),
+            cluster_size.slice_mut(),
+            histogram_symbols.slice_mut(),
+            clusters.slice_mut(),
+            pairs.slice_mut(),
+            num_clusters,
+            num_blocks,
+            256usize,
+            max_num_pairs,
+            scratch_space,
+        );
+        <Alloc as Allocator<HistogramPair>>::free_cell(alloc, core::mem::take(&mut pairs));
+        <Alloc as Allocator<u32>>::free_cell(alloc, core::mem::take(&mut cluster_size));
+
+        new_index = try_allocate::<u32, _>(alloc, num_clusters)?;
+        for item in new_index.slice_mut().iter_mut() {
+            *item = kInvalidIndex;
+        }
+        pos = 0usize;
+        {
+            let mut next_index: u32 = 0u32;
+            for i in 0usize..num_blocks {
+                let mut histo: HistogramType = HistogramType::default();
+                let mut best_out: u32;
+                let mut best_bits: floatX;
+                HistogramClear(&mut histo);
+                for _j in 0usize..block_lengths.slice()[i] as usize {
+                    HistogramAddItem(&mut histo, u64::from(data[pos].clone()) as usize);
+                    pos = pos.wrapping_add(1);
+                }
+                best_out = if i == 0usize {
+                    histogram_symbols.slice()[0]
+                } else {
+                    histogram_symbols.slice()[i.wrapping_sub(1)]
+                };
+                best_bits = BrotliHistogramBitCostDistance(
+                    &mut histo,
+                    &mut all_histograms.slice_mut()[(best_out as usize)],
+                    scratch_space,
+                );
+                for j in 0usize..num_final_clusters {
+                    let cur_bits: floatX = BrotliHistogramBitCostDistance(
+                        &mut histo,
+                        &mut all_histograms.slice_mut()[(clusters.slice()[j] as usize)],
+                        scratch_space,
+                    );
+                    if cur_bits < best_bits {
+                        best_bits = cur_bits;
+                        best_out = clusters.slice()[j];
+                    }
+                }
+                histogram_symbols.slice_mut()[i] = best_out;
+                if new_index.slice()[best_out as usize] == kInvalidIndex {
+                    new_index.slice_mut()[best_out as usize] = next_index;
+                    next_index = next_index.wrapping_add(1);
+                }
+            }
+        }
+        <Alloc as Allocator<u32>>::free_cell(alloc, core::mem::take(&mut clusters));
+        <Alloc as Allocator<HistogramType>>::free_cell(alloc, core::mem::take(&mut all_histograms));
+        split.try_reserve(alloc, num_blocks)?;
+        {
+            let mut cur_length: u32 = 0u32;
+            let mut block_idx: usize = 0usize;
+            let mut max_type: u8 = 0u8;
+            for i in 0usize..num_blocks {
+                cur_length = cur_length.wrapping_add(block_lengths.slice()[i]);
+                if i.wrapping_add(1) == num_blocks
+                    || histogram_symbols.slice()[i] != histogram_symbols.slice()[i.wrapping_add(1)]
+                {
+                    let id: u8 = new_index.slice()[(histogram_symbols.slice()[i] as usize)] as u8;
+                    split.types.slice_mut()[block_idx] = id;
+                    split.lengths.slice_mut()[block_idx] = cur_length;
+                    max_type = max(max_type, id);
+                    cur_length = 0u32;
                     block_idx = block_idx.wrapping_add(1);
                 }
             }
-            i = i.wrapping_add(1);
+            split.num_blocks = block_idx;
+            split.num_types = (max_type as usize).wrapping_add(1);
         }
-    }
-    i = 0usize;
-    while i < num_blocks {
-        {
-            let num_to_combine: usize = min(num_blocks.wrapping_sub(i), 64);
-
-            for j in 0usize..num_to_combine {
-                HistogramClear(&mut histograms.slice_mut()[j]);
-                for _k in 0usize..block_lengths.slice()[i.wrapping_add(j)] as usize {
-                    HistogramAddItem(
-                        &mut histograms.slice_mut()[j],
-                        u64::from(data[pos].clone()) as usize,
-                    );
-                    pos = pos.wrapping_add(1);
-                }
-                let new_cost = BrotliPopulationCost(&histograms.slice()[j], scratch_space);
-                (histograms.slice_mut()[j]).set_bit_cost(new_cost);
-
-                new_clusters[j] = j as u32;
-                symbols[j] = j as u32;
-                sizes[j] = 1u32;
-            }
-            let num_new_clusters: usize = BrotliHistogramCombine(
-                histograms.slice_mut(),
-                &mut sizes[..],
-                &mut symbols[..],
-                &mut new_clusters[..],
-                pairs.slice_mut(),
-                num_to_combine,
-                num_to_combine,
-                64usize,
-                max_num_pairs,
-                scratch_space,
-            );
-            {
-                if all_histograms_capacity < all_histograms_size.wrapping_add(num_new_clusters) {
-                    let mut _new_size: usize = if all_histograms_capacity == 0usize {
-                        all_histograms_size.wrapping_add(num_new_clusters)
-                    } else {
-                        all_histograms_capacity
-                    };
-                    while _new_size < all_histograms_size.wrapping_add(num_new_clusters) {
-                        _new_size = _new_size.wrapping_mul(2);
-                    }
-                    let mut new_array = allocate::<HistogramType, _>(alloc, _new_size);
-                    new_array.slice_mut()[..all_histograms_capacity]
-                        .clone_from_slice(&all_histograms.slice()[..all_histograms_capacity]);
-                    <Alloc as Allocator<HistogramType>>::free_cell(
-                        alloc,
-                        core::mem::replace(&mut all_histograms, new_array),
-                    );
-                    all_histograms_capacity = _new_size;
-                }
-            }
-            {
-                if cluster_size_capacity < cluster_size_size.wrapping_add(num_new_clusters) {
-                    let mut _new_size: usize = if cluster_size_capacity == 0usize {
-                        cluster_size_size.wrapping_add(num_new_clusters)
-                    } else {
-                        cluster_size_capacity
-                    };
-                    while _new_size < cluster_size_size.wrapping_add(num_new_clusters) {
-                        _new_size = _new_size.wrapping_mul(2);
-                    }
-                    let mut new_array = allocate::<u32, _>(alloc, _new_size);
-                    new_array.slice_mut()[..cluster_size_capacity]
-                        .clone_from_slice(&cluster_size.slice()[..cluster_size_capacity]);
-                    <Alloc as Allocator<u32>>::free_cell(
-                        alloc,
-                        core::mem::replace(&mut cluster_size, new_array),
-                    );
-                    cluster_size_capacity = _new_size;
-                }
-            }
-            for j in 0usize..num_new_clusters {
-                all_histograms.slice_mut()[all_histograms_size] =
-                    histograms.slice()[new_clusters[j] as usize].clone();
-                all_histograms_size = all_histograms_size.wrapping_add(1);
-                cluster_size.slice_mut()[cluster_size_size] = sizes[new_clusters[j] as usize];
-                cluster_size_size = cluster_size_size.wrapping_add(1);
-                remap[new_clusters[j] as usize] = j as u32;
-            }
-            for j in 0usize..num_to_combine {
-                histogram_symbols.slice_mut()[i.wrapping_add(j)] =
-                    (num_clusters as u32).wrapping_add(remap[symbols[j] as usize]);
-            }
-            num_clusters = num_clusters.wrapping_add(num_new_clusters);
-        }
-        i = i.wrapping_add(64);
-    }
-    <Alloc as Allocator<HistogramType>>::free_cell(alloc, core::mem::take(&mut histograms));
-    max_num_pairs = min(
-        (64usize).wrapping_mul(num_clusters),
-        num_clusters.wrapping_div(2).wrapping_mul(num_clusters),
-    );
-    if pairs_capacity < max_num_pairs.wrapping_add(1) {
-        let new_cell = allocate::<HistogramPair, _>(alloc, max_num_pairs.wrapping_add(1));
-        <Alloc as Allocator<HistogramPair>>::free_cell(
-            alloc,
-            core::mem::replace(&mut pairs, new_cell),
-        );
-    }
-    clusters = allocate::<u32, _>(alloc, num_clusters);
-    i = 0usize;
-    for item in clusters.slice_mut()[..num_clusters].iter_mut() {
-        *item = i as u32;
-        i = i.wrapping_add(1);
-    }
-    let num_final_clusters: usize = BrotliHistogramCombine(
-        all_histograms.slice_mut(),
-        cluster_size.slice_mut(),
-        histogram_symbols.slice_mut(),
-        clusters.slice_mut(),
-        pairs.slice_mut(),
-        num_clusters,
-        num_blocks,
-        256usize,
-        max_num_pairs,
-        scratch_space,
-    );
-    <Alloc as Allocator<HistogramPair>>::free_cell(alloc, core::mem::take(&mut pairs));
-    <Alloc as Allocator<u32>>::free_cell(alloc, core::mem::take(&mut cluster_size));
-
-    let mut new_index = allocate::<u32, _>(alloc, num_clusters);
-    for item in new_index.slice_mut().iter_mut() {
-        *item = kInvalidIndex;
-    }
-    pos = 0usize;
-    {
-        let mut next_index: u32 = 0u32;
-        for i in 0usize..num_blocks {
-            let mut histo: HistogramType = HistogramType::default();
-            let mut best_out: u32;
-            let mut best_bits: floatX;
-            HistogramClear(&mut histo);
-            for _j in 0usize..block_lengths.slice()[i] as usize {
-                HistogramAddItem(&mut histo, u64::from(data[pos].clone()) as usize);
-                pos = pos.wrapping_add(1);
-            }
-            best_out = if i == 0usize {
-                histogram_symbols.slice()[0]
-            } else {
-                histogram_symbols.slice()[i.wrapping_sub(1)]
-            };
-            best_bits = BrotliHistogramBitCostDistance(
-                &mut histo,
-                &mut all_histograms.slice_mut()[(best_out as usize)],
-                scratch_space,
-            );
-            for j in 0usize..num_final_clusters {
-                let cur_bits: floatX = BrotliHistogramBitCostDistance(
-                    &mut histo,
-                    &mut all_histograms.slice_mut()[(clusters.slice()[j] as usize)],
-                    scratch_space,
-                );
-                if cur_bits < best_bits {
-                    best_bits = cur_bits;
-                    best_out = clusters.slice()[j];
-                }
-            }
-            histogram_symbols.slice_mut()[i] = best_out;
-            if new_index.slice()[best_out as usize] == kInvalidIndex {
-                new_index.slice_mut()[best_out as usize] = next_index;
-                next_index = next_index.wrapping_add(1);
-            }
-        }
-    }
-    <Alloc as Allocator<u32>>::free_cell(alloc, core::mem::take(&mut clusters));
-    <Alloc as Allocator<HistogramType>>::free_cell(alloc, core::mem::take(&mut all_histograms));
-    {
-        if split.types_alloc_size() < num_blocks {
-            let mut _new_size: usize = if split.types_alloc_size() == 0usize {
-                num_blocks
-            } else {
-                split.types_alloc_size()
-            };
-            while _new_size < num_blocks {
-                _new_size = _new_size.wrapping_mul(2);
-            }
-            let mut new_array = allocate::<u8, _>(alloc, _new_size);
-            new_array.slice_mut()[..split.types_alloc_size()]
-                .clone_from_slice(&split.types.slice()[..split.types_alloc_size()]);
-            <Alloc as Allocator<u8>>::free_cell(
-                alloc,
-                core::mem::replace(&mut split.types, new_array),
-            );
-        }
-    }
-    {
-        if split.lengths_alloc_size() < num_blocks {
-            let mut _new_size: usize = if split.lengths_alloc_size() == 0usize {
-                num_blocks
-            } else {
-                split.lengths_alloc_size()
-            };
-            while _new_size < num_blocks {
-                _new_size = _new_size.wrapping_mul(2);
-            }
-            let mut new_array = allocate::<u32, _>(alloc, _new_size);
-            new_array.slice_mut()[..split.lengths_alloc_size()]
-                .clone_from_slice(split.lengths.slice());
-            <Alloc as Allocator<u32>>::free_cell(
-                alloc,
-                core::mem::replace(&mut split.lengths, new_array),
-            );
-        }
-    }
-    {
-        let mut cur_length: u32 = 0u32;
-        let mut block_idx: usize = 0usize;
-        let mut max_type: u8 = 0u8;
-        for i in 0usize..num_blocks {
-            cur_length = cur_length.wrapping_add(block_lengths.slice()[i]);
-            if i.wrapping_add(1) == num_blocks
-                || histogram_symbols.slice()[i] != histogram_symbols.slice()[i.wrapping_add(1)]
-            {
-                let id: u8 = new_index.slice()[(histogram_symbols.slice()[i] as usize)] as u8;
-                split.types.slice_mut()[block_idx] = id;
-                split.lengths.slice_mut()[block_idx] = cur_length;
-                max_type = max(max_type, id);
-                cur_length = 0u32;
-                block_idx = block_idx.wrapping_add(1);
-            }
-        }
-        split.num_blocks = block_idx;
-        split.num_types = (max_type as usize).wrapping_add(1);
-    }
+        Some(())
+    })();
     <Alloc as Allocator<u32>>::free_cell(alloc, new_index);
+    if result.is_none() {
+        <Alloc as Allocator<u32>>::free_cell(alloc, clusters);
+        <Alloc as Allocator<HistogramPair>>::free_cell(alloc, pairs);
+        <Alloc as Allocator<HistogramType>>::free_cell(alloc, histograms);
+        <Alloc as Allocator<u32>>::free_cell(alloc, cluster_size);
+        <Alloc as Allocator<HistogramType>>::free_cell(alloc, all_histograms);
+    }
     <Alloc as Allocator<u32>>::free_cell(alloc, block_lengths);
     <Alloc as Allocator<u32>>::free_cell(alloc, histogram_symbols);
+    result
 }
 
 fn SplitByteVector<
@@ -725,45 +708,7 @@ where
         split.num_types = 1;
         return Some(());
     } else if length < kMinLengthForBlockSplitting {
-        {
-            if split.types_alloc_size() < split.num_blocks.wrapping_add(1) {
-                let mut _new_size: usize = if split.types_alloc_size() == 0usize {
-                    split.num_blocks.wrapping_add(1)
-                } else {
-                    split.types_alloc_size()
-                };
-
-                while _new_size < split.num_blocks.wrapping_add(1) {
-                    _new_size = _new_size.wrapping_mul(2);
-                }
-                let mut new_array = try_allocate::<u8, _>(alloc, _new_size)?;
-                new_array.slice_mut()[..split.types_alloc_size()]
-                    .clone_from_slice(&split.types.slice()[..split.types_alloc_size()]);
-                <Alloc as Allocator<u8>>::free_cell(
-                    alloc,
-                    core::mem::replace(&mut split.types, new_array),
-                );
-            }
-        }
-        {
-            if split.lengths_alloc_size() < split.num_blocks.wrapping_add(1) {
-                let mut _new_size: usize = if split.lengths_alloc_size() == 0usize {
-                    split.num_blocks.wrapping_add(1)
-                } else {
-                    split.lengths_alloc_size()
-                };
-                while _new_size < split.num_blocks.wrapping_add(1) {
-                    _new_size = _new_size.wrapping_mul(2);
-                }
-                let mut new_array = try_allocate::<u32, _>(alloc, _new_size)?;
-                new_array.slice_mut()[..split.lengths_alloc_size()]
-                    .clone_from_slice(&split.lengths.slice()[..split.lengths_alloc_size()]);
-                <Alloc as Allocator<u32>>::free_cell(
-                    alloc,
-                    core::mem::replace(&mut split.lengths, new_array),
-                );
-            }
-        }
+        split.try_reserve(alloc, split.num_blocks.checked_add(1)?)?;
         split.num_types = 1;
         split.types.slice_mut()[split.num_blocks] = 0u8;
         split.lengths.slice_mut()[split.num_blocks] = length as u32;
@@ -834,8 +779,8 @@ where
     <Alloc as Allocator<u8>>::free_cell(alloc, switch_signal);
     <Alloc as Allocator<u16>>::free_cell(alloc, new_id);
     <Alloc as Allocator<HistogramType>>::free_cell(alloc, histograms);
-    if let Some(num_blocks) = num_blocks {
-        ClusterBlocks::<HistogramType, Alloc, IntegerType>(
+    let result = num_blocks.and_then(|num_blocks| {
+        try_cluster_blocks::<HistogramType, Alloc, IntegerType>(
             alloc,
             data,
             length,
@@ -843,10 +788,10 @@ where
             scratch_space,
             block_ids.slice_mut(),
             split,
-        );
-    }
+        )
+    });
     <Alloc as Allocator<u8>>::free_cell(alloc, block_ids);
-    num_blocks.map(|_| ())
+    result
 }
 
 pub fn BrotliSplitBlock<
