@@ -8,8 +8,8 @@ use super::{
 use crate::enc::static_dict::{
     BrotliDictionary, FindMatchLengthWithLimit, BROTLI_UNALIGNED_LOAD32,
 };
-use crate::memory::{try_alloc_cell, try_copy_slice, Allocator, SliceWrapper, SliceWrapperMut};
 use crate::enc::util::floatX;
+use crate::memory::{try_alloc_cell, try_copy_slice, Allocator, SliceWrapper, SliceWrapperMut};
 
 pub const kInfinity: floatX = 1.7e38;
 

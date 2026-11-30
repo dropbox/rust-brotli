@@ -1,8 +1,6 @@
 use core;
 use core::cmp::min;
 
-use crate::memory as alloc;
-use crate::memory::{SliceWrapper, SliceWrapperMut};
 use super::block_split::BlockSplit;
 use super::command::Command;
 use super::constants::{
@@ -10,6 +8,8 @@ use super::constants::{
 };
 use super::util::floatX;
 use super::vectorization::Mem256i;
+use crate::memory as alloc;
+use crate::memory::{SliceWrapper, SliceWrapperMut};
 
 //#[derive(Clone)] clone is broken for arrays > 32
 pub struct HistogramLiteral {

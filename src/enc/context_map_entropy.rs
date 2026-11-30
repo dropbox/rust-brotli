@@ -1,13 +1,13 @@
 use core;
 
-use crate::memory as alloc;
-use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
 use super::input_pair::{InputPair, InputReference, InputReferenceMut};
 pub use super::ir_interpret::{push_base, Context, IRInterpreter};
 use super::util::{floatX, FastLog2u16};
 use super::weights::{Weights, BLEND_FIXED_POINT_PRECISION};
 use super::{find_stride, interface};
+use crate::memory as alloc;
 use crate::memory::alloc_if;
+use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
 
 const DEFAULT_CM_SPEED_INDEX: usize = 8;
 const NUM_SPEEDS_TO_TRY: usize = 16;

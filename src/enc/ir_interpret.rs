@@ -1,9 +1,9 @@
-use crate::memory::SliceWrapper;
 use super::constants::{kSigned3BitContextLookup, kUTF8ContextLookup};
 use super::histogram::ContextType;
 use super::input_pair::InputReference;
 use super::interface;
 use super::interface::LiteralPredictionModeNibble;
+use crate::memory::SliceWrapper;
 pub trait IRInterpreter {
     fn inc_local_byte_offset(&mut self, inc: usize);
     fn local_byte_offset(&self) -> usize;

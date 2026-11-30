@@ -2,8 +2,6 @@ use crate::memory::Allocator;
 use core;
 use core::cmp::{max, min};
 
-use crate::memory as alloc;
-use crate::memory::{SliceWrapper, SliceWrapperMut};
 use super::backward_references::{
     try_create_backward_references, AdvHashSpecialization, AdvHasher, AnyHasher, BasicHasher,
     BrotliEncoderMode, BrotliEncoderParams, BrotliHasherParams, H2Sub, H3Sub, H4Sub, H54Sub, H5Sub,
@@ -36,9 +34,11 @@ use super::metablock::{
 pub use super::parameters::BrotliEncoderParameter;
 use super::static_dict::{kNumDistanceCacheEntries, BrotliGetDictionary};
 use super::util::{floatX, Log2FloorNonZero};
-use crate::memory::{alloc_default, try_alloc_cell};
 use crate::enc::input_pair::InputReferenceMut;
 use crate::enc::utf8_util::is_mostly_utf8;
+use crate::memory as alloc;
+use crate::memory::{alloc_default, try_alloc_cell};
+use crate::memory::{SliceWrapper, SliceWrapperMut};
 
 //fn BrotliCreateHqZopfliBackwardReferences(m: &mut [MemoryManager],
 //                                          dictionary: &[BrotliDictionary],

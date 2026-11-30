@@ -422,7 +422,10 @@ fn compress_multi_rejects_short_block_id_remap_buffer() {
         ));
         assert_eq!(input.view().slice(), INPUT);
         assert_eq!(
-            allocators[failed_worker].unwrap_view_mut().0.matching_allocations,
+            allocators[failed_worker]
+                .unwrap_view_mut()
+                .0
+                .matching_allocations,
             1
         );
         for allocator in &mut allocators {

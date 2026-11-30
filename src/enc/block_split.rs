@@ -1,6 +1,6 @@
 use crate::memory as alloc;
-use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
 use crate::memory::{alloc_default, try_alloc_cell};
+use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
 
 pub struct BlockSplit<Alloc: alloc::Allocator<u8> + alloc::Allocator<u32>> {
     pub num_types: usize,

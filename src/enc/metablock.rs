@@ -1,8 +1,6 @@
 use core;
 use core::cmp::{max, min};
 
-use crate::memory as alloc;
-use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
 use super::backward_references::BrotliEncoderParams;
 use super::bit_cost::{BitsEntropy, BrotliPopulationCost};
 use super::block_split::BlockSplit;
@@ -22,8 +20,10 @@ use super::histogram::{
     HistogramAddHistogram, HistogramAddItem, HistogramClear, HistogramCommand, HistogramDistance,
     HistogramLiteral,
 };
-use crate::memory::{alloc_default, try_alloc_cell};
 use crate::enc::floatX;
+use crate::memory as alloc;
+use crate::memory::{alloc_default, try_alloc_cell};
+use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
 
 pub fn BrotliInitDistanceParams(params: &mut BrotliEncoderParams, npostfix: u32, ndirect: u32) {
     let dist_params = &mut params.dist;

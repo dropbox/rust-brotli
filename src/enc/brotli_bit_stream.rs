@@ -5,13 +5,11 @@ use core::cmp::{max, min};
 #[cfg(feature = "std")]
 use std::io::Write;
 
-use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
+use super::super::core;
 use super::super::dictionary::{
     kBrotliDictionary, kBrotliDictionaryOffsetsByLength, kBrotliDictionarySizeBitsByLength,
 };
 use super::super::transform::TransformDictionaryWord;
-use super::super::core;
-use crate::memory as alloc;
 use super::block_split::BlockSplit;
 use super::combined_alloc::BrotliAlloc;
 use super::command::{Command, GetCopyLengthCode, GetInsertLengthCode};
@@ -36,7 +34,9 @@ use super::static_dict::kNumDistanceCacheEntries;
 use super::util::floatX;
 use super::{find_stride, interface, prior_eval, stride_eval};
 use crate::enc::backward_references::BrotliEncoderParams;
+use crate::memory as alloc;
 use crate::memory::{alloc_default, allocate, try_alloc_cell};
+use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
 use crate::VERSION;
 
 pub struct PrefixCodeRange {
