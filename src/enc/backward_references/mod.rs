@@ -14,7 +14,7 @@ use super::static_dict::{
     BROTLI_UNALIGNED_LOAD32, BROTLI_UNALIGNED_LOAD64,
 };
 use super::util::{floatX, Log2FloorNonZero};
-use crate::enc::combined_alloc::allocate;
+use crate::enc::combined_alloc::try_allocate;
 
 pub static kInvalidMatch: u32 = 0x0fff_ffff;
 static kCutoffTransformsCount: u32 = 10;
@@ -1173,12 +1173,9 @@ impl<
         if ix_end >= ix_start + lookahead * 2 && lookahead == 4 {
             let num = self.num.slice_mut();
             let buckets = self.buckets.slice_mut();
-            assert_eq!(num.len(), self.specialization.bucket_size() as usize);
-            assert_eq!(
-                buckets.len(),
-                self.specialization.bucket_size() as usize
-                    * self.specialization.block_size() as usize
-            );
+            let bucket_size = self.specialization.bucket_size() as usize;
+            assert!(num.len() >= bucket_size);
+            assert!(buckets.len() >= bucket_size * self.specialization.block_size() as usize);
             let shift = self.specialization.hash_shift();
             let chunk_count = (ix_end - ix_start) / 4;
             for chunk_id in 0..chunk_count {
@@ -1249,12 +1246,9 @@ impl<
             let del = (ix_end - ix_start) / REG_SIZE;
             let num = self.num.slice_mut();
             let buckets = self.buckets.slice_mut();
-            assert_eq!(num.len(), self.specialization.bucket_size() as usize);
-            assert_eq!(
-                buckets.len(),
-                self.specialization.bucket_size() as usize
-                    * self.specialization.block_size() as usize
-            );
+            let bucket_size = self.specialization.bucket_size() as usize;
+            assert!(num.len() >= bucket_size);
+            assert!(buckets.len() >= bucket_size * self.specialization.block_size() as usize);
             let shift = self.specialization.hash_shift();
             for chunk_id in 0..del {
                 let ix_offset = ix_start + chunk_id * REG_SIZE;
@@ -1337,12 +1331,9 @@ impl<
             let del = (ix_end - ix_start) / REG_SIZE;
             let num = self.num.slice_mut();
             let buckets = self.buckets.slice_mut();
-            assert_eq!(num.len(), self.specialization.bucket_size() as usize);
-            assert_eq!(
-                buckets.len(),
-                self.specialization.bucket_size() as usize
-                    * self.specialization.block_size() as usize
-            );
+            let bucket_size = self.specialization.bucket_size() as usize;
+            assert!(num.len() >= bucket_size);
+            assert!(buckets.len() >= bucket_size * self.specialization.block_size() as usize);
             let shift = self.specialization.hash_shift();
             for chunk_id in 0..del {
                 let ix_offset = ix_start + chunk_id * REG_SIZE;
@@ -1421,12 +1412,9 @@ impl<
             let del = (ix_end - ix_start) / REG_SIZE;
             let num = self.num.slice_mut();
             let buckets = self.buckets.slice_mut();
-            assert_eq!(num.len(), self.specialization.bucket_size() as usize);
-            assert_eq!(
-                buckets.len(),
-                self.specialization.bucket_size() as usize
-                    * self.specialization.block_size() as usize
-            );
+            let bucket_size = self.specialization.bucket_size() as usize;
+            assert!(num.len() >= bucket_size);
+            assert!(buckets.len() >= bucket_size * self.specialization.block_size() as usize);
             let shift = self.specialization.hash_shift();
             for chunk_id in 0..del {
                 let ix_offset = ix_start + chunk_id * REG_SIZE;
@@ -1989,93 +1977,67 @@ fn SearchInStaticDictionary<HasherType: AnyHasher>(
     is_match_found
 }
 
-impl<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>> CloneWithAlloc<Alloc>
-    for BasicHasher<H2Sub<Alloc>>
-{
-    fn clone_with_alloc(&self, m: &mut Alloc) -> Self {
-        let mut ret = BasicHasher::<H2Sub<Alloc>> {
-            GetHasherCommon: self.GetHasherCommon.clone(),
-            buckets_: H2Sub {
-                buckets_: allocate::<u32, _>(m, self.buckets_.buckets_.len()),
-            },
-            h9_opts: self.h9_opts,
-        };
-        ret.buckets_
-            .buckets_
-            .slice_mut()
-            .clone_from_slice(self.buckets_.buckets_.slice());
-        ret
-    }
+fn try_clone_hasher_table<T: Copy, Alloc: Allocator<T>>(
+    alloc: &mut Alloc,
+    table: &[T],
+) -> Option<Alloc::AllocatedMemory> {
+    let mut clone = try_allocate(alloc, table.len())?;
+    clone.slice_mut()[..table.len()].copy_from_slice(table);
+    Some(clone)
 }
-impl<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>> CloneWithAlloc<Alloc>
-    for BasicHasher<H3Sub<Alloc>>
-{
-    fn clone_with_alloc(&self, m: &mut Alloc) -> Self {
-        let mut ret = BasicHasher::<H3Sub<Alloc>> {
-            GetHasherCommon: self.GetHasherCommon.clone(),
-            buckets_: H3Sub::<Alloc> {
-                buckets_: allocate::<u32, _>(m, self.buckets_.buckets_.len()),
-            },
-            h9_opts: self.h9_opts,
-        };
-        ret.buckets_
-            .buckets_
-            .slice_mut()
-            .clone_from_slice(self.buckets_.buckets_.slice());
-        ret
-    }
-}
-impl<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>> CloneWithAlloc<Alloc>
-    for BasicHasher<H4Sub<Alloc>>
-{
-    fn clone_with_alloc(&self, m: &mut Alloc) -> Self {
-        let mut ret = BasicHasher::<H4Sub<Alloc>> {
-            GetHasherCommon: self.GetHasherCommon.clone(),
-            buckets_: H4Sub::<Alloc> {
-                buckets_: allocate::<u32, _>(m, self.buckets_.buckets_.len()),
-            },
-            h9_opts: self.h9_opts,
-        };
-        ret.buckets_
-            .buckets_
-            .slice_mut()
-            .clone_from_slice(self.buckets_.buckets_.slice());
-        ret
-    }
-}
-impl<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>> CloneWithAlloc<Alloc>
-    for BasicHasher<H54Sub<Alloc>>
-{
-    fn clone_with_alloc(&self, m: &mut Alloc) -> Self {
-        let mut ret = BasicHasher::<H54Sub<Alloc>> {
-            GetHasherCommon: self.GetHasherCommon.clone(),
-            buckets_: H54Sub::<Alloc> {
-                buckets_: allocate::<u32, _>(m, self.buckets_.len()),
-            },
-            h9_opts: self.h9_opts,
-        };
-        ret.buckets_
-            .buckets_
-            .slice_mut()
-            .clone_from_slice(self.buckets_.buckets_.slice());
-        ret
-    }
-}
-impl<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>> H9<Alloc> {
-    pub(crate) fn try_clone_with_alloc(&self, m: &mut Alloc) -> Option<Self> {
-        let mut num = allocate::<u16, _>(m, self.num_.len());
-        if num.len() != self.num_.len() {
-            <Alloc as Allocator<u16>>::free_cell(m, num);
-            return None;
+
+macro_rules! impl_basic_hasher_clone {
+    ($sub:ident) => {
+        impl<Alloc: Allocator<u16> + Allocator<u32>> BasicHasher<$sub<Alloc>> {
+            fn try_clone_with_alloc(&self, alloc: &mut Alloc) -> Option<Self> {
+                Some(Self {
+                    GetHasherCommon: self.GetHasherCommon.clone(),
+                    buckets_: $sub {
+                        buckets_: try_clone_hasher_table(alloc, self.buckets_.slice())?,
+                    },
+                    h9_opts: self.h9_opts,
+                })
+            }
         }
-        let mut buckets = allocate::<u32, _>(m, self.buckets_.len());
-        if buckets.len() != self.buckets_.len() {
-            <Alloc as Allocator<u32>>::free_cell(m, buckets);
-            <Alloc as Allocator<u16>>::free_cell(m, num);
-            return None;
+
+        impl<Alloc: Allocator<u16> + Allocator<u32>> CloneWithAlloc<Alloc>
+            for BasicHasher<$sub<Alloc>>
+        {
+            fn clone_with_alloc(&self, alloc: &mut Alloc) -> Self {
+                self.try_clone_with_alloc(alloc)
+                    .expect("failed to allocate basic hasher clone")
+            }
         }
-        num.slice_mut().copy_from_slice(self.num_.slice());
-        buckets.slice_mut().copy_from_slice(self.buckets_.slice());
+    };
+}
+
+impl_basic_hasher_clone!(H2Sub);
+impl_basic_hasher_clone!(H3Sub);
+impl_basic_hasher_clone!(H4Sub);
+impl_basic_hasher_clone!(H54Sub);
+
+fn try_clone_hasher_tables<Alloc: Allocator<u16> + Allocator<u32>>(
+    alloc: &mut Alloc,
+    num: &[u16],
+    buckets: &[u32],
+) -> Option<(
+    <Alloc as Allocator<u16>>::AllocatedMemory,
+    <Alloc as Allocator<u32>>::AllocatedMemory,
+)> {
+    let num = try_clone_hasher_table(alloc, num)?;
+    match try_clone_hasher_table(alloc, buckets) {
+        Some(buckets) => Some((num, buckets)),
+        None => {
+            <Alloc as Allocator<u16>>::free_cell(alloc, num);
+            None
+        }
+    }
+}
+
+impl<Alloc: Allocator<u16> + Allocator<u32>> H9<Alloc> {
+    fn try_clone_with_alloc(&self, alloc: &mut Alloc) -> Option<Self> {
+        let (num, buckets) =
+            try_clone_hasher_tables(alloc, self.num_.slice(), self.buckets_.slice())?;
         Some(Self {
             num_: num,
             buckets_: buckets,
@@ -2084,29 +2046,33 @@ impl<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>> H9<Alloc> {
         })
     }
 }
-impl<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>> CloneWithAlloc<Alloc> for H9<Alloc> {
-    fn clone_with_alloc(&self, m: &mut Alloc) -> Self {
-        self.try_clone_with_alloc(m)
+impl<Alloc: Allocator<u16> + Allocator<u32>> CloneWithAlloc<Alloc> for H9<Alloc> {
+    fn clone_with_alloc(&self, alloc: &mut Alloc) -> Self {
+        self.try_clone_with_alloc(alloc)
             .expect("failed to allocate H9 hasher clone")
     }
 }
-impl<
-        Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>,
-        Special: AdvHashSpecialization + Sized + Clone,
-    > CloneWithAlloc<Alloc> for AdvHasher<Special, Alloc>
+impl<Special: AdvHashSpecialization + Sized + Clone, Alloc: Allocator<u16> + Allocator<u32>>
+    AdvHasher<Special, Alloc>
 {
-    fn clone_with_alloc(&self, m: &mut Alloc) -> Self {
-        let mut num = allocate::<u16, _>(m, self.num.len());
-        num.slice_mut().clone_from_slice(self.num.slice());
-        let mut buckets = allocate::<u32, _>(m, self.buckets.len());
-        buckets.slice_mut().clone_from_slice(self.buckets.slice());
-        AdvHasher::<Special, Alloc> {
+    fn try_clone_with_alloc(&self, alloc: &mut Alloc) -> Option<Self> {
+        let (num, buckets) =
+            try_clone_hasher_tables(alloc, self.num.slice(), self.buckets.slice())?;
+        Some(Self {
             GetHasherCommon: self.GetHasherCommon.clone(),
             specialization: self.specialization.clone(),
             num,
             buckets,
             h9_opts: self.h9_opts,
-        }
+        })
+    }
+}
+impl<Special: AdvHashSpecialization + Sized + Clone, Alloc: Allocator<u16> + Allocator<u32>>
+    CloneWithAlloc<Alloc> for AdvHasher<Special, Alloc>
+{
+    fn clone_with_alloc(&self, alloc: &mut Alloc) -> Self {
+        self.try_clone_with_alloc(alloc)
+            .expect("failed to allocate advanced hasher clone")
     }
 }
 
@@ -2175,23 +2141,27 @@ impl<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>> PartialEq<UnionHasher
         }
     }
 }
-impl<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>> CloneWithAlloc<Alloc>
-    for UnionHasher<Alloc>
-{
-    fn clone_with_alloc(&self, m: &mut Alloc) -> Self {
-        match *self {
-            UnionHasher::H2(ref hasher) => UnionHasher::H2(hasher.clone_with_alloc(m)),
-            UnionHasher::H3(ref hasher) => UnionHasher::H3(hasher.clone_with_alloc(m)),
-            UnionHasher::H4(ref hasher) => UnionHasher::H4(hasher.clone_with_alloc(m)),
-            UnionHasher::H5(ref hasher) => UnionHasher::H5(hasher.clone_with_alloc(m)),
-            UnionHasher::H5q7(ref hasher) => UnionHasher::H5q7(hasher.clone_with_alloc(m)),
-            UnionHasher::H5q5(ref hasher) => UnionHasher::H5q5(hasher.clone_with_alloc(m)),
-            UnionHasher::H6(ref hasher) => UnionHasher::H6(hasher.clone_with_alloc(m)),
-            UnionHasher::H54(ref hasher) => UnionHasher::H54(hasher.clone_with_alloc(m)),
-            UnionHasher::H9(ref hasher) => UnionHasher::H9(hasher.clone_with_alloc(m)),
-            UnionHasher::H10(ref hasher) => UnionHasher::H10(hasher.clone_with_alloc(m)),
-            UnionHasher::Uninit => UnionHasher::Uninit,
+impl<Alloc: Allocator<u16> + Allocator<u32>> UnionHasher<Alloc> {
+    pub(crate) fn try_clone_with_alloc(&self, alloc: &mut Alloc) -> Option<Self> {
+        match self {
+            Self::H2(hasher) => hasher.try_clone_with_alloc(alloc).map(Self::H2),
+            Self::H3(hasher) => hasher.try_clone_with_alloc(alloc).map(Self::H3),
+            Self::H4(hasher) => hasher.try_clone_with_alloc(alloc).map(Self::H4),
+            Self::H5(hasher) => hasher.try_clone_with_alloc(alloc).map(Self::H5),
+            Self::H5q7(hasher) => hasher.try_clone_with_alloc(alloc).map(Self::H5q7),
+            Self::H5q5(hasher) => hasher.try_clone_with_alloc(alloc).map(Self::H5q5),
+            Self::H6(hasher) => hasher.try_clone_with_alloc(alloc).map(Self::H6),
+            Self::H54(hasher) => hasher.try_clone_with_alloc(alloc).map(Self::H54),
+            Self::H9(hasher) => hasher.try_clone_with_alloc(alloc).map(Self::H9),
+            Self::H10(hasher) => hasher.try_clone_with_alloc(alloc).map(Self::H10),
+            Self::Uninit => Some(Self::Uninit),
         }
+    }
+}
+impl<Alloc: Allocator<u16> + Allocator<u32>> CloneWithAlloc<Alloc> for UnionHasher<Alloc> {
+    fn clone_with_alloc(&self, alloc: &mut Alloc) -> Self {
+        self.try_clone_with_alloc(alloc)
+            .expect("failed to allocate hasher clone")
     }
 }
 macro_rules! match_all_hashers_mut {

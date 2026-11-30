@@ -106,6 +106,72 @@ impl<T: Clone + Default + 'static> Allocator<T> for ShortAllocator {
 impl BrotliAlloc for ShortAllocator {}
 
 #[test]
+fn compress_multi_slice_rejects_short_input_copy() {
+    let mut allocators = [SendAlloc::new(
+        ShortAllocator::new::<u8>(1),
+        UnionHasher::Uninit,
+    )];
+    let result = CompressMultiSlice(
+        &BrotliEncoderParams::default(),
+        b"test input",
+        &mut [0; 256],
+        &mut allocators,
+        &mut crate::enc::singlethreading::SingleThreadedSpawner::default(),
+    );
+    assert!(matches!(
+        result,
+        Err(BrotliEncoderThreadError::InsufficientOutputSpace)
+    ));
+    assert_eq!(allocators[0].unwrap_view_mut().0.live_allocations, 0);
+}
+
+#[test]
+fn compress_part_rejects_short_fast_encoder_buffers() {
+    use crate::enc::entropy_encode::HuffmanTree;
+
+    fn check<T: 'static>(quality: i32, worker: usize, fail_at: usize) {
+        let input = (
+            TestSlice(include_bytes!("../../../testdata/alice29.txt")),
+            BrotliEncoderParams {
+                quality,
+                ..Default::default()
+            },
+        );
+        let result = compress_part(
+            UnionHasher::Uninit,
+            worker,
+            2,
+            &input,
+            ShortAllocator::new::<T>(fail_at),
+        );
+        assert!(
+            matches!(
+                result.compressed,
+                Err(BrotliEncoderThreadError::InsufficientOutputSpace)
+            ),
+            "quality {}, worker {}, type {}, allocation {}",
+            quality,
+            worker,
+            core::any::type_name::<T>(),
+            fail_at
+        );
+        assert_eq!(result.alloc.matching_allocations, fail_at);
+        assert_eq!(result.alloc.live_allocations, 0);
+    }
+
+    for worker in 0..2 {
+        for quality in 0..=1 {
+            check::<i32>(quality, worker, 1); // Hash table.
+        }
+        check::<u32>(1, worker, 1); // Two-pass command buffer.
+        check::<u8>(1, worker, if worker == 0 { 2 } else { 4 }); // Two-pass literal buffer.
+        for quality in 0..=2 {
+            check::<HuffmanTree>(quality, worker, 1);
+        }
+    }
+}
+
+#[test]
 fn compress_part_rejects_short_encoder_storage() {
     for quality in [1, 11] {
         let input = (
@@ -207,6 +273,46 @@ fn assert_h10_allocation_failure(
         ..Default::default()
     };
     assert_hasher_allocation_failure::<u32>(&params, num_threads, failing_worker, fail_at);
+}
+
+#[test]
+fn compress_multi_rejects_short_basic_hasher_allocations() {
+    for (quality, size_hint) in [(2, 0), (3, 0), (4, 0), (4, 1 << 20)] {
+        let mut params = BrotliEncoderParams {
+            quality,
+            size_hint,
+            ..Default::default()
+        };
+        assert_hasher_allocation_failure::<u32>(&params, 2, 0, 1);
+        assert_hasher_allocation_failure::<u32>(&params, 2, 1, 1);
+        params.favor_cpu_efficiency = true;
+        assert_hasher_allocation_failure::<u32>(&params, 2, 1, 1);
+        assert_hasher_allocation_failure::<u32>(&params, 3, 1, 1);
+    }
+}
+
+#[test]
+fn compress_multi_rejects_short_advanced_hasher_allocations() {
+    fn check<T: 'static>(quality: i32, size_hint: usize) {
+        let mut params = BrotliEncoderParams {
+            quality,
+            size_hint,
+            ..Default::default()
+        };
+        assert_hasher_allocation_failure::<T>(&params, 2, 0, 1); // First worker.
+        assert_hasher_allocation_failure::<T>(&params, 2, 1, 1); // Custom dictionary setup.
+        params.favor_cpu_efficiency = true;
+        assert_hasher_allocation_failure::<T>(&params, 2, 1, 1); // Shared dictionary precomputation.
+        assert_hasher_allocation_failure::<T>(&params, 3, 1, 1); // Clone for a spawned worker.
+        if cfg!(debug_assertions) {
+            assert_hasher_allocation_failure::<T>(&params, 2, 1, 2); // Debug dictionary rebuild.
+        }
+    }
+
+    for (quality, size_hint) in [(5, 0), (7, 0), (8, 0), (8, (1 << 22) + 1)] {
+        check::<u16>(quality, size_hint);
+        check::<u32>(quality, size_hint);
+    }
 }
 
 #[test]
