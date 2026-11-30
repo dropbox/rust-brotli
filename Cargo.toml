@@ -11,6 +11,8 @@ keywords = ["brotli", "decompression", "lz77", "huffman", "nostd"]
 categories = ["compression", "no-std"]
 readme = "README.md"
 autobins = false
+# Edition 2015 stops inferring examples once one is declared explicitly.
+autoexamples = true
 edition = "2015"
 rust-version = "1.59.0"
 include = [
