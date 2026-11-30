@@ -184,7 +184,7 @@ where
         window_mask_: window_mask as usize,
         invalid_pos_: invalid_pos,
         buckets_: buckets,
-        forest: m32.alloc_cell(num_nodes * 2),
+        forest: allocate(m32, num_nodes * 2),
         ringbuffer_break,
     }
 }

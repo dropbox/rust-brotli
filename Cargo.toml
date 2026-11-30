@@ -43,6 +43,10 @@ required-features = ["std"]
 name = "precomputed_h10_dictionary"
 required-features = ["std"]
 
+[[test]]
+name = "worker_allocation_lengths"
+required-features = ["std"]
+
 [profile.release]
 lto = true
 incremental = false
