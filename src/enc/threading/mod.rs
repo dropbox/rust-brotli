@@ -7,14 +7,14 @@ use core::ops::Range;
 #[cfg(feature = "std")]
 use std;
 
-use super::backward_references::{AnyHasher, BrotliEncoderParams, CloneWithAlloc, UnionHasher};
+use super::backward_references::{AnyHasher, BrotliEncoderParams, UnionHasher};
 use super::encode::{
     hasher_setup, BrotliEncoderDestroyInstance, BrotliEncoderMaxCompressedSize,
     BrotliEncoderOperation, SanitizeParams,
 };
 use super::BrotliAlloc;
 use crate::concat::{BroCatli, BroCatliResult};
-use crate::enc::combined_alloc::{alloc_default, allocate};
+use crate::enc::combined_alloc::{alloc_default, try_allocate};
 use crate::enc::encode::BrotliEncoderStateStruct;
 
 pub type PoisonedThreadError = ();
@@ -313,8 +313,13 @@ where
     <Alloc as Allocator<u32>>::AllocatedMemory: Send + Sync,
 {
     let input = if let InternalSendAlloc::A(ref mut alloc, ref _extra) = alloc_per_thread[0].0 {
-        let mut input = allocate::<u8, _>(alloc, input_slice.len());
-        input.slice_mut().clone_from_slice(input_slice);
+        let mut input = try_allocate::<u8, _>(alloc, input_slice.len())
+            .ok_or(BrotliEncoderThreadError::InsufficientOutputSpace)?;
+        if input.len() != input_slice.len() {
+            <Alloc as Allocator<u8>>::free_cell(alloc, input);
+            return Err(BrotliEncoderThreadError::InsufficientOutputSpace);
+        }
+        input.slice_mut().copy_from_slice(input_slice);
         input
     } else {
         alloc_default::<u8, Alloc>()
@@ -349,15 +354,16 @@ where
 {
     let mut range = get_range(thread_index, num_threads, input_and_params.0.len());
     let out_capacity = BrotliEncoderMaxCompressedSize(range.end - range.start);
-    let mut mem = allocate::<u8, _>(&mut alloc, out_capacity);
-    if mem.len() < out_capacity {
-        <Alloc as Allocator<u8>>::free_cell(&mut alloc, mem);
-        hasher.free(&mut alloc);
-        return CompressionThreadResult {
-            compressed: Err(BrotliEncoderThreadError::InsufficientOutputSpace),
-            alloc,
-        };
-    }
+    let mut mem = match try_allocate::<u8, _>(&mut alloc, out_capacity) {
+        Some(mem) => mem,
+        None => {
+            hasher.free(&mut alloc);
+            return CompressionThreadResult {
+                compressed: Err(BrotliEncoderThreadError::InsufficientOutputSpace),
+                alloc,
+            };
+        }
+    };
     let mut state = BrotliEncoderStateStruct::new(alloc);
     state.params = input_and_params.1.clone();
     if thread_index != 0 {
@@ -500,18 +506,9 @@ where
                     .map_err(|()| BrotliEncoderThreadError::OtherThreadPanic)?;
                 if thread_index + 1 != num_threads {
                     let (alloc, out_hasher) = alloc_per_thread[thread_index].unwrap_view_mut();
-                    *out_hasher = match &hasher {
-                        UnionHasher::H9(hasher) => UnionHasher::H9(
-                            hasher
-                                .try_clone_with_alloc(alloc)
-                                .ok_or(BrotliEncoderThreadError::InsufficientOutputSpace)?,
-                        ),
-                        UnionHasher::H10(tree) => UnionHasher::H10(
-                            tree.try_clone_with_alloc(alloc)
-                                .ok_or(BrotliEncoderThreadError::InsufficientOutputSpace)?,
-                        ),
-                        _ => hasher.clone_with_alloc(alloc),
-                    };
+                    *out_hasher = hasher
+                        .try_clone_with_alloc(alloc)
+                        .ok_or(BrotliEncoderThreadError::InsufficientOutputSpace)?;
                     thread_spawner.spawn(
                         &mut spawner_and_input,
                         &mut alloc_per_thread[thread_index],

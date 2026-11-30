@@ -35,7 +35,7 @@ use super::static_dict::kNumDistanceCacheEntries;
 use super::util::floatX;
 use super::{find_stride, interface, prior_eval, stride_eval};
 use crate::enc::backward_references::BrotliEncoderParams;
-use crate::enc::combined_alloc::{alloc_default, alloc_or_default, allocate, try_allocate};
+use crate::enc::combined_alloc::{alloc_default, allocate, try_allocate};
 use crate::VERSION;
 
 pub struct PrefixCodeRange {
@@ -932,6 +932,29 @@ pub fn BrotliBuildAndStoreHuffmanTreeFast<AllocHT: alloc::Allocator<HuffmanTree>
     storage_ix: &mut usize,
     storage: &mut [u8],
 ) {
+    try_build_and_store_huffman_tree_fast(
+        m,
+        histogram,
+        histogram_total,
+        max_bits,
+        depth,
+        bits,
+        storage_ix,
+        storage,
+    )
+    .expect("failed to allocate fast Huffman tree");
+}
+
+pub(crate) fn try_build_and_store_huffman_tree_fast<AllocHT: alloc::Allocator<HuffmanTree>>(
+    m: &mut AllocHT,
+    histogram: &[u32],
+    histogram_total: usize,
+    max_bits: usize,
+    depth: &mut [u8],
+    bits: &mut [u16],
+    storage_ix: &mut usize,
+    storage: &mut [u8],
+) -> Option<()> {
     let mut count: u64 = 0;
     let mut symbols: [u64; 4] = [0; 4];
     let mut length: u64 = 0;
@@ -951,16 +974,14 @@ pub fn BrotliBuildAndStoreHuffmanTreeFast<AllocHT: alloc::Allocator<HuffmanTree>
         BrotliWriteBits(max_bits as u8, symbols[0], storage_ix, storage);
         depth[symbols[0] as usize] = 0u8;
         bits[symbols[0] as usize] = 0u16;
-        return;
+        return Some(());
     }
     for depth_elem in depth[..(length as usize)].iter_mut() {
         *depth_elem = 0; // memset
     }
     {
-        // FIXME: computation in u64, followed by allocation which might be less than u64
-        let max_tree_size: u64 = (2u64).wrapping_mul(length).wrapping_add(1);
-        // FIXME: makes little sense to test if N+1 > 0 -- always true unless wrapping. Perhaps use allocate() instead?
-        let mut tree = alloc_or_default::<HuffmanTree, _>(m, max_tree_size as usize);
+        let max_tree_size = 2 * length as usize + 1;
+        let mut tree = try_allocate::<HuffmanTree, _>(m, max_tree_size)?;
         let mut count_limit: u32;
         count_limit = 1u32;
         'break11: loop {
@@ -1129,6 +1150,7 @@ pub fn BrotliBuildAndStoreHuffmanTreeFast<AllocHT: alloc::Allocator<HuffmanTree>
             }
         }
     }
+    Some(())
 }
 
 pub struct MetaBlockSplit<
@@ -2580,7 +2602,7 @@ impl RecoderState {
     }
 }
 
-pub(crate) fn store_meta_block_fast<Cb, Alloc: BrotliAlloc>(
+pub(crate) fn try_store_meta_block_fast<Cb, Alloc: BrotliAlloc>(
     m: &mut Alloc,
     input: &[u8],
     start_pos: usize,
@@ -2595,7 +2617,8 @@ pub(crate) fn store_meta_block_fast<Cb, Alloc: BrotliAlloc>(
     storage_ix: &mut usize,
     storage: &mut [u8],
     cb: &mut Cb,
-) where
+) -> Option<()>
+where
     Cb: FnMut(
         &mut interface::PredictionModeContextMap<InputReferenceMut>,
         &mut [StaticCommand],
@@ -2646,7 +2669,7 @@ pub(crate) fn store_meta_block_fast<Cb, Alloc: BrotliAlloc>(
             num_literals = num_literals.wrapping_add(cmd.insert_len_ as usize);
             pos = pos.wrapping_add(cmd.copy_len() as usize);
         }
-        BrotliBuildAndStoreHuffmanTreeFast(
+        try_build_and_store_huffman_tree_fast(
             m,
             &mut histogram[..],
             num_literals,
@@ -2655,7 +2678,7 @@ pub(crate) fn store_meta_block_fast<Cb, Alloc: BrotliAlloc>(
             &mut lit_bits[..],
             storage_ix,
             storage,
-        );
+        )?;
         StoreStaticCommandHuffmanTree(storage_ix, storage);
         StoreStaticDistanceHuffmanTree(storage_ix, storage);
         StoreDataWithHuffmanCodes(
@@ -2695,7 +2718,7 @@ pub(crate) fn store_meta_block_fast<Cb, Alloc: BrotliAlloc>(
             &mut cmd_histo,
             &mut dist_histo,
         );
-        BrotliBuildAndStoreHuffmanTreeFast(
+        try_build_and_store_huffman_tree_fast(
             m,
             lit_histo.slice(),
             lit_histo.total_count_,
@@ -2704,8 +2727,8 @@ pub(crate) fn store_meta_block_fast<Cb, Alloc: BrotliAlloc>(
             &mut lit_bits[..],
             storage_ix,
             storage,
-        );
-        BrotliBuildAndStoreHuffmanTreeFast(
+        )?;
+        try_build_and_store_huffman_tree_fast(
             m,
             cmd_histo.slice(),
             cmd_histo.total_count_,
@@ -2714,8 +2737,8 @@ pub(crate) fn store_meta_block_fast<Cb, Alloc: BrotliAlloc>(
             &mut cmd_bits[..],
             storage_ix,
             storage,
-        );
-        BrotliBuildAndStoreHuffmanTreeFast(
+        )?;
+        try_build_and_store_huffman_tree_fast(
             m,
             dist_histo.slice(),
             dist_histo.total_count_,
@@ -2724,7 +2747,7 @@ pub(crate) fn store_meta_block_fast<Cb, Alloc: BrotliAlloc>(
             &mut dist_bits[..],
             storage_ix,
             storage,
-        );
+        )?;
         StoreDataWithHuffmanCodes(
             input,
             start_pos,
@@ -2744,7 +2767,9 @@ pub(crate) fn store_meta_block_fast<Cb, Alloc: BrotliAlloc>(
     if is_last {
         JumpToByteBoundary(storage_ix, storage);
     }
+    Some(())
 }
+
 fn BrotliStoreUncompressedMetaBlockHeader(
     length: usize,
     storage_ix: &mut usize,
