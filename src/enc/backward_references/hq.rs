@@ -10,7 +10,7 @@ use super::{
     fix_unbroken_len, kDistanceCacheIndex, kDistanceCacheOffset, kInvalidMatch, AnyHasher,
     BrotliEncoderParams,
 };
-use crate::enc::combined_alloc::{alloc_if, alloc_or_default};
+use crate::enc::combined_alloc::alloc_or_default;
 use crate::enc::command::{
     combine_length_codes, BrotliDistanceParams, Command, GetCopyLengthCode, GetInsertLengthCode,
     PrefixEncodeCopyDistance,
@@ -201,22 +201,42 @@ impl Default for StartPosQueue {
     }
 }
 
+fn try_allocate<T, A: Allocator<T>>(alloc: &mut A, len: usize) -> Option<A::AllocatedMemory> {
+    let memory = alloc_or_default(alloc, len);
+    if memory.len() < len {
+        alloc.free_cell(memory);
+        return None;
+    }
+    Some(memory)
+}
+
 impl<AllocF: Allocator<floatX>> ZopfliCostModel<AllocF> {
-    fn init(m: &mut AllocF, dist: &BrotliDistanceParams, num_bytes: usize) -> Self {
-        Self {
+    fn try_init(m: &mut AllocF, dist: &BrotliDistanceParams, num_bytes: usize) -> Option<Self> {
+        let literal_count = num_bytes.checked_add(2)?;
+        let distance_count = if dist.alphabet_size == 0 {
+            0
+        } else {
+            num_bytes.checked_add(dist.alphabet_size as usize)?
+        };
+        let literal_costs = try_allocate(m, literal_count)?;
+        let cost_dist = match try_allocate(m, distance_count) {
+            Some(memory) => memory,
+            None => {
+                m.free_cell(literal_costs);
+                return None;
+            }
+        };
+        Some(Self {
             num_bytes_: num_bytes,
-            cost_cmd_: [0.0; 704],
+            cost_cmd_: [0.0; BROTLI_NUM_COMMAND_SYMBOLS],
             min_cost_cmd_: 0.0,
-            // FIXME: makes little sense to test if N+2 > 0 -- always true unless wrapping. Perhaps use allocate() instead?
-            literal_costs_: alloc_or_default::<floatX, _>(m, num_bytes + 2),
-            // FIXME: possible bug because allocation size is different from the condition
-            cost_dist_: alloc_if::<floatX, _>(
-                dist.alphabet_size > 0,
-                m,
-                num_bytes + dist.alphabet_size as usize,
+            literal_costs_: literal_costs,
+            cost_dist_: cost_dist,
+            distance_histogram_size: min(
+                dist.alphabet_size,
+                BROTLI_MAX_EFFECTIVE_DISTANCE_ALPHABET_SIZE as u32,
             ),
-            distance_histogram_size: min(dist.alphabet_size, 544),
-        }
+        })
     }
 
     fn set_from_literal_costs(
@@ -880,8 +900,54 @@ pub fn BrotliZopfliComputeShortestPath<
 where
     Buckets: PartialEq<Buckets>,
 {
+    try_compute_shortest_path(
+        m,
+        dictionary,
+        num_bytes,
+        position,
+        ringbuffer,
+        ringbuffer_mask,
+        ringbuffer_break,
+        params,
+        max_backward_limit,
+        dist_cache,
+        handle,
+        nodes,
+    )
+    .unwrap_or_else(|| {
+        if let Some(start) = nodes.first_mut() {
+            start.u = Union1::next(u32::MAX);
+        }
+        0
+    })
+}
+
+fn try_compute_shortest_path<
+    AllocU32: Allocator<u32>,
+    Buckets: Allocable<u32, AllocU32> + SliceWrapperMut<u32> + SliceWrapper<u32>,
+    Params: H10Params,
+    AllocF: Allocator<floatX>,
+>(
+    m: &mut AllocF,
+    dictionary: Option<&BrotliDictionary>,
+    num_bytes: usize,
+    position: usize,
+    ringbuffer: &[u8],
+    ringbuffer_mask: usize,
+    ringbuffer_break: Option<core::num::NonZeroUsize>,
+    params: &BrotliEncoderParams,
+    max_backward_limit: usize,
+    dist_cache: &[i32],
+    handle: &mut H10<AllocU32, Buckets, Params>,
+    nodes: &mut [ZopfliNode],
+) -> Option<usize>
+where
+    Buckets: PartialEq<Buckets>,
+{
     let max_zopfli_len: usize = MaxZopfliLen(params);
-    let mut model: ZopfliCostModel<AllocF>;
+    if nodes.len() <= num_bytes {
+        return None;
+    }
     let mut queue: StartPosQueue;
     let mut matches = [0; MAX_NUM_MATCHES_H10];
     let store_end: usize = if num_bytes >= STORE_LOOKAHEAD_H_10 {
@@ -897,10 +963,7 @@ where
     let lz_matches_offset: usize = 0usize;
     (nodes[0]).length = 0u32;
     (nodes[0]).u = Union1::cost(0.0);
-    model = ZopfliCostModel::init(m, &params.dist, num_bytes);
-    if !(0i32 == 0) {
-        return 0usize;
-    }
+    let mut model = ZopfliCostModel::try_init(m, &params.dist, num_bytes)?;
     model.set_from_literal_costs(position, ringbuffer, ringbuffer_mask);
     queue = StartPosQueue::default();
     i = 0usize;
@@ -982,7 +1045,7 @@ where
 
     model.cleanup(m);
 
-    ComputeShortestPathFromNodes(num_bytes, nodes)
+    Some(ComputeShortestPathFromNodes(num_bytes, nodes))
 }
 
 pub fn BrotliCreateZopfliBackwardReferences<
@@ -1007,14 +1070,56 @@ pub fn BrotliCreateZopfliBackwardReferences<
 ) where
     Buckets: PartialEq<Buckets>,
 {
-    let max_backward_limit: usize = (1usize << params.lgwin).wrapping_sub(16);
-    // FIXME: makes little sense to test if N+1 > 0 -- always true unless wrapping. Perhaps use allocate() instead?
-    let mut nodes = alloc_or_default::<ZopfliNode, _>(alloc, num_bytes + 1);
-    if !(0i32 == 0) {
-        return;
+    if try_create_zopfli_backward_references(
+        alloc,
+        dictionary,
+        num_bytes,
+        position,
+        ringbuffer,
+        ringbuffer_mask,
+        ringbuffer_break,
+        params,
+        hasher,
+        dist_cache,
+        last_insert_len,
+        commands,
+        num_commands,
+        num_literals,
+    )
+    .is_none()
+    {
+        *last_insert_len = last_insert_len.wrapping_add(num_bytes);
     }
-    BrotliInitZopfliNodes(nodes.slice_mut(), num_bytes.wrapping_add(1));
-    *num_commands = num_commands.wrapping_add(BrotliZopfliComputeShortestPath(
+}
+
+pub(crate) fn try_create_zopfli_backward_references<
+    Alloc: Allocator<u32> + Allocator<floatX> + Allocator<ZopfliNode>,
+    Buckets: Allocable<u32, Alloc> + SliceWrapperMut<u32> + SliceWrapper<u32>,
+    Params: H10Params,
+>(
+    alloc: &mut Alloc,
+    dictionary: Option<&BrotliDictionary>,
+    num_bytes: usize,
+    position: usize,
+    ringbuffer: &[u8],
+    ringbuffer_mask: usize,
+    ringbuffer_break: Option<core::num::NonZeroUsize>,
+    params: &BrotliEncoderParams,
+    hasher: &mut H10<Alloc, Buckets, Params>,
+    dist_cache: &mut [i32],
+    last_insert_len: &mut usize,
+    commands: &mut [Command],
+    num_commands: &mut usize,
+    num_literals: &mut usize,
+) -> Option<()>
+where
+    Buckets: PartialEq<Buckets>,
+{
+    let max_backward_limit: usize = (1usize << params.lgwin).wrapping_sub(16);
+    let node_count = num_bytes.checked_add(1)?;
+    let mut nodes = try_allocate::<ZopfliNode, _>(alloc, node_count)?;
+    BrotliInitZopfliNodes(nodes.slice_mut(), node_count);
+    let path = try_compute_shortest_path(
         alloc,
         dictionary,
         num_bytes,
@@ -1027,24 +1132,23 @@ pub fn BrotliCreateZopfliBackwardReferences<
         dist_cache,
         hasher,
         nodes.slice_mut(),
-    ));
-    if !(0i32 == 0) {
-        return;
-    }
-    BrotliZopfliCreateCommands(
-        num_bytes,
-        position,
-        max_backward_limit,
-        nodes.slice(),
-        dist_cache,
-        last_insert_len,
-        params,
-        commands,
-        num_literals,
     );
-    {
-        <Alloc as Allocator<ZopfliNode>>::free_cell(alloc, core::mem::take(&mut nodes));
+    if let Some(command_count) = path {
+        *num_commands = num_commands.wrapping_add(command_count);
+        BrotliZopfliCreateCommands(
+            num_bytes,
+            position,
+            max_backward_limit,
+            nodes.slice(),
+            dist_cache,
+            last_insert_len,
+            params,
+            commands,
+            num_literals,
+        );
     }
+    <Alloc as Allocator<ZopfliNode>>::free_cell(alloc, nodes);
+    path.map(|_| ())
 }
 
 fn SetCost(histogram: &[u32], histogram_size: usize, literal_histogram: bool, cost: &mut [floatX]) {
@@ -1260,193 +1364,249 @@ pub fn BrotliCreateHqZopfliBackwardReferences<
 ) where
     Buckets: PartialEq<Buckets>,
 {
+    if try_create_hq_zopfli_backward_references(
+        alloc,
+        dictionary,
+        num_bytes,
+        position,
+        ringbuffer,
+        ringbuffer_mask,
+        ringbuffer_break,
+        params,
+        hasher,
+        dist_cache,
+        last_insert_len,
+        commands,
+        num_commands,
+        num_literals,
+    )
+    .is_none()
+    {
+        *last_insert_len = last_insert_len.wrapping_add(num_bytes);
+    }
+}
+
+pub(crate) fn try_create_hq_zopfli_backward_references<
+    Alloc: Allocator<u32> + Allocator<u64> + Allocator<floatX> + Allocator<ZopfliNode>,
+    Buckets: Allocable<u32, Alloc> + SliceWrapperMut<u32> + SliceWrapper<u32>,
+    Params: H10Params,
+>(
+    alloc: &mut Alloc,
+    dictionary: Option<&BrotliDictionary>,
+    num_bytes: usize,
+    position: usize,
+    ringbuffer: &[u8],
+    ringbuffer_mask: usize,
+    ringbuffer_break: Option<core::num::NonZeroUsize>,
+    params: &BrotliEncoderParams,
+    hasher: &mut H10<Alloc, Buckets, Params>,
+    dist_cache: &mut [i32],
+    last_insert_len: &mut usize,
+    commands: &mut [Command],
+    num_commands: &mut usize,
+    num_literals: &mut usize,
+) -> Option<()>
+where
+    Buckets: PartialEq<Buckets>,
+{
     let max_backward_limit: usize = (1usize << params.lgwin).wrapping_sub(16);
-    let mut num_matches = alloc_or_default::<u32, _>(alloc, num_bytes);
-    let mut matches_size: usize = (4usize).wrapping_mul(num_bytes);
-    let store_end: usize = if num_bytes >= STORE_LOOKAHEAD_H_10 {
-        position
-            .wrapping_add(num_bytes)
-            .wrapping_sub(STORE_LOOKAHEAD_H_10)
-            .wrapping_add(1)
-    } else {
-        position
+    let mut matches_size = num_bytes.checked_mul(4)?;
+    let mut num_matches = try_allocate::<u32, _>(alloc, num_bytes)?;
+    let mut matches = match try_allocate::<u64, _>(alloc, matches_size) {
+        Some(memory) => memory,
+        None => {
+            <Alloc as Allocator<u32>>::free_cell(alloc, num_matches);
+            return None;
+        }
     };
-    let mut cur_match_pos: usize = 0usize;
-    let mut i: usize;
+    let result = (|| {
+        let store_end: usize = if num_bytes >= STORE_LOOKAHEAD_H_10 {
+            position
+                .wrapping_add(num_bytes)
+                .wrapping_sub(STORE_LOOKAHEAD_H_10)
+                .wrapping_add(1)
+        } else {
+            position
+        };
+        let mut cur_match_pos: usize = 0usize;
+        let mut i: usize;
 
-    let mut orig_dist_cache = [0i32; 4];
+        let mut orig_dist_cache = [0i32; 4];
 
-    let mut model: ZopfliCostModel<Alloc>;
-    let mut matches = alloc_or_default::<u64, _>(alloc, matches_size);
-    let gap: usize = 0usize;
-    let shadow_matches: usize = 0usize;
-    i = 0usize;
-    while i.wrapping_add(hasher.HashTypeLength()).wrapping_sub(1) < num_bytes {
-        {
-            let pos: usize = position.wrapping_add(i);
-            let max_distance: usize = min(pos, max_backward_limit);
-            let max_length: usize = num_bytes.wrapping_sub(i);
-
-            let mut j: usize;
+        let gap: usize = 0usize;
+        let shadow_matches: usize = 0usize;
+        i = 0usize;
+        while i.wrapping_add(hasher.HashTypeLength()).wrapping_sub(1) < num_bytes {
             {
-                if matches_size < cur_match_pos.wrapping_add(128).wrapping_add(shadow_matches) {
-                    let mut new_size: usize = if matches_size == 0usize {
-                        cur_match_pos.wrapping_add(128).wrapping_add(shadow_matches)
-                    } else {
-                        matches_size
-                    };
-                    while new_size < cur_match_pos.wrapping_add(128).wrapping_add(shadow_matches) {
-                        new_size = new_size.wrapping_mul(2);
+                let pos: usize = position.wrapping_add(i);
+                let max_distance: usize = min(pos, max_backward_limit);
+                let max_length: usize = num_bytes.wrapping_sub(i);
+
+                let mut j: usize;
+                {
+                    if matches_size < cur_match_pos.wrapping_add(128).wrapping_add(shadow_matches) {
+                        let mut new_size: usize = if matches_size == 0usize {
+                            cur_match_pos.wrapping_add(128).wrapping_add(shadow_matches)
+                        } else {
+                            matches_size
+                        };
+                        while new_size
+                            < cur_match_pos.wrapping_add(128).wrapping_add(shadow_matches)
+                        {
+                            new_size = new_size.checked_mul(2)?;
+                        }
+                        let mut new_array = try_allocate::<u64, _>(alloc, new_size)?;
+                        if matches_size != 0 {
+                            for (dst, src) in new_array
+                                .slice_mut()
+                                .split_at_mut(matches_size)
+                                .0
+                                .iter_mut()
+                                .zip(matches.slice().split_at(matches_size).0.iter())
+                            {
+                                *dst = *src;
+                            }
+                        }
+                        {
+                            <Alloc as Allocator<u64>>::free_cell(
+                                alloc,
+                                core::mem::take(&mut matches),
+                            );
+                        }
+                        matches = new_array;
+                        matches_size = new_size;
                     }
-                    let mut new_array = alloc_or_default::<u64, _>(alloc, new_size);
-                    if matches_size != 0 {
-                        for (dst, src) in new_array
+                }
+                let num_found_matches: usize = FindAllMatchesH10(
+                    hasher,
+                    dictionary, //&params.dictionary ,
+                    ringbuffer,
+                    ringbuffer_mask,
+                    ringbuffer_break,
+                    pos,
+                    max_length,
+                    max_distance,
+                    gap,
+                    params,
+                    &mut matches.slice_mut()[cur_match_pos.wrapping_add(shadow_matches)..],
+                );
+                let cur_match_end: usize = cur_match_pos.wrapping_add(num_found_matches);
+                j = cur_match_pos;
+                while j.wrapping_add(1) < cur_match_end {
+                    {}
+                    j = j.wrapping_add(1);
+                }
+                num_matches.slice_mut()[i] = num_found_matches as u32;
+                if num_found_matches > 0usize {
+                    let match_len =
+                        BackwardMatch(matches.slice()[cur_match_end.wrapping_sub(1)]).length();
+                    if match_len > 325usize {
+                        let skip: usize = match_len.wrapping_sub(1);
+                        let tmp = matches.slice()[(cur_match_end.wrapping_sub(1) as usize)];
+                        matches.slice_mut()[cur_match_pos] = tmp;
+                        cur_match_pos = cur_match_pos.wrapping_add(1);
+                        num_matches.slice_mut()[i] = 1u32;
+                        hasher.StoreRange(
+                            ringbuffer,
+                            ringbuffer_mask,
+                            pos.wrapping_add(1),
+                            min(pos.wrapping_add(match_len), store_end),
+                        );
+                        for item in num_matches
                             .slice_mut()
-                            .split_at_mut(matches_size)
+                            .split_at_mut(i.wrapping_add(1))
+                            .1
+                            .split_at_mut(skip)
                             .0
                             .iter_mut()
-                            .zip(matches.slice().split_at(matches_size).0.iter())
                         {
-                            *dst = *src;
+                            *item = 0;
                         }
+                        i = i.wrapping_add(skip);
+                    } else {
+                        cur_match_pos = cur_match_end;
                     }
-                    {
-                        <Alloc as Allocator<u64>>::free_cell(alloc, core::mem::take(&mut matches));
-                    }
-                    matches = new_array;
-                    matches_size = new_size;
                 }
             }
-            if !(0i32 == 0) {
-                return;
-            }
-            let num_found_matches: usize = FindAllMatchesH10(
-                hasher,
-                dictionary, //&params.dictionary ,
-                ringbuffer,
-                ringbuffer_mask,
-                ringbuffer_break,
-                pos,
-                max_length,
-                max_distance,
-                gap,
-                params,
-                &mut matches.slice_mut()[cur_match_pos.wrapping_add(shadow_matches)..],
-            );
-            let cur_match_end: usize = cur_match_pos.wrapping_add(num_found_matches);
-            j = cur_match_pos;
-            while j.wrapping_add(1) < cur_match_end {
-                {}
-                j = j.wrapping_add(1);
-            }
-            num_matches.slice_mut()[i] = num_found_matches as u32;
-            if num_found_matches > 0usize {
-                let match_len =
-                    BackwardMatch(matches.slice()[cur_match_end.wrapping_sub(1)]).length();
-                if match_len > 325usize {
-                    let skip: usize = match_len.wrapping_sub(1);
-                    let tmp = matches.slice()[(cur_match_end.wrapping_sub(1) as usize)];
-                    matches.slice_mut()[cur_match_pos] = tmp;
-                    cur_match_pos = cur_match_pos.wrapping_add(1);
-                    num_matches.slice_mut()[i] = 1u32;
-                    hasher.StoreRange(
-                        ringbuffer,
-                        ringbuffer_mask,
-                        pos.wrapping_add(1),
-                        min(pos.wrapping_add(match_len), store_end),
-                    );
-                    for item in num_matches
-                        .slice_mut()
-                        .split_at_mut(i.wrapping_add(1))
-                        .1
-                        .split_at_mut(skip)
-                        .0
-                        .iter_mut()
-                    {
-                        *item = 0;
-                    }
-                    i = i.wrapping_add(skip);
-                } else {
-                    cur_match_pos = cur_match_end;
-                }
-            }
+            i = i.wrapping_add(1);
         }
-        i = i.wrapping_add(1);
-    }
-    let orig_num_literals: usize = *num_literals;
-    let orig_last_insert_len: usize = *last_insert_len;
-    for (i, j) in orig_dist_cache
-        .split_at_mut(4)
-        .0
-        .iter_mut()
-        .zip(dist_cache.split_at(4).0)
-    {
-        *i = *j;
-    }
-    let orig_num_commands: usize = *num_commands;
-    // FIXME: makes little sense to test if N+1 > 0 -- always true unless wrapping. Perhaps use allocate() instead?
-    let mut nodes = alloc_or_default::<ZopfliNode, _>(alloc, num_bytes + 1);
-    if !(0i32 == 0) {
-        return;
-    }
-    model = ZopfliCostModel::init(alloc, &params.dist, num_bytes);
-    if !(0i32 == 0) {
-        return;
-    }
-    for i in 0usize..2usize {
-        BrotliInitZopfliNodes(nodes.slice_mut(), num_bytes.wrapping_add(1));
-        if i == 0usize {
-            model.set_from_literal_costs(position, ringbuffer, ringbuffer_mask);
-        } else {
-            model.set_from_commands(
-                position,
-                ringbuffer,
-                ringbuffer_mask,
-                commands,
-                num_commands.wrapping_sub(orig_num_commands),
-                orig_last_insert_len,
-            );
-        }
-        *num_commands = orig_num_commands;
-        *num_literals = orig_num_literals;
-        *last_insert_len = orig_last_insert_len;
-        for (i, j) in dist_cache
+        let orig_num_literals: usize = *num_literals;
+        let orig_last_insert_len: usize = *last_insert_len;
+        for (i, j) in orig_dist_cache
             .split_at_mut(4)
             .0
             .iter_mut()
-            .zip(orig_dist_cache.split_at(4).0)
+            .zip(dist_cache.split_at(4).0)
         {
             *i = *j;
         }
-        *num_commands = num_commands.wrapping_add(ZopfliIterate(
-            num_bytes,
-            position,
-            ringbuffer,
-            ringbuffer_mask,
-            ringbuffer_break,
-            params,
-            max_backward_limit,
-            gap,
-            dist_cache,
-            &mut model,
-            num_matches.slice(),
-            matches.slice(),
-            nodes.slice_mut(),
-        ));
-        BrotliZopfliCreateCommands(
-            num_bytes,
-            position,
-            max_backward_limit,
-            nodes.slice(),
-            dist_cache,
-            last_insert_len,
-            params,
-            commands,
-            num_literals,
-        );
-    }
-    model.cleanup(alloc);
-    <Alloc as Allocator<ZopfliNode>>::free_cell(alloc, nodes);
+        let orig_num_commands: usize = *num_commands;
+        let node_count = num_bytes.checked_add(1)?;
+        let mut nodes = try_allocate::<ZopfliNode, _>(alloc, node_count)?;
+        let mut model = match ZopfliCostModel::try_init(alloc, &params.dist, num_bytes) {
+            Some(model) => model,
+            None => {
+                <Alloc as Allocator<ZopfliNode>>::free_cell(alloc, nodes);
+                return None;
+            }
+        };
+        for i in 0usize..2usize {
+            BrotliInitZopfliNodes(nodes.slice_mut(), node_count);
+            if i == 0usize {
+                model.set_from_literal_costs(position, ringbuffer, ringbuffer_mask);
+            } else {
+                model.set_from_commands(
+                    position,
+                    ringbuffer,
+                    ringbuffer_mask,
+                    commands,
+                    num_commands.wrapping_sub(orig_num_commands),
+                    orig_last_insert_len,
+                );
+            }
+            *num_commands = orig_num_commands;
+            *num_literals = orig_num_literals;
+            *last_insert_len = orig_last_insert_len;
+            for (i, j) in dist_cache
+                .split_at_mut(4)
+                .0
+                .iter_mut()
+                .zip(orig_dist_cache.split_at(4).0)
+            {
+                *i = *j;
+            }
+            *num_commands = num_commands.wrapping_add(ZopfliIterate(
+                num_bytes,
+                position,
+                ringbuffer,
+                ringbuffer_mask,
+                ringbuffer_break,
+                params,
+                max_backward_limit,
+                gap,
+                dist_cache,
+                &mut model,
+                num_matches.slice(),
+                matches.slice(),
+                nodes.slice_mut(),
+            ));
+            BrotliZopfliCreateCommands(
+                num_bytes,
+                position,
+                max_backward_limit,
+                nodes.slice(),
+                dist_cache,
+                last_insert_len,
+                params,
+                commands,
+                num_literals,
+            );
+        }
+        model.cleanup(alloc);
+        <Alloc as Allocator<ZopfliNode>>::free_cell(alloc, nodes);
+        Some(())
+    })();
     <Alloc as Allocator<u64>>::free_cell(alloc, matches);
     <Alloc as Allocator<u32>>::free_cell(alloc, num_matches);
+    result
 }
