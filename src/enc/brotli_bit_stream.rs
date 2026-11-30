@@ -35,7 +35,7 @@ use super::util::floatX;
 use super::{find_stride, interface, prior_eval, stride_eval};
 use crate::enc::backward_references::BrotliEncoderParams;
 use crate::memory as alloc;
-use crate::memory::{alloc_default, allocate, try_alloc_cell};
+use crate::memory::{alloc_default, try_alloc_cell};
 use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
 use crate::VERSION;
 
@@ -73,22 +73,32 @@ struct CommandQueue<'a, Alloc: BrotliAlloc + 'a> {
 }
 
 impl<'a, Alloc: BrotliAlloc> CommandQueue<'a, Alloc> {
-    fn new(
+    fn try_new(
         alloc: &'a mut Alloc,
         num_commands: usize,
         pred_mode: interface::PredictionModeContextMap<InputReferenceMut<'a>>,
         mb: InputPair<'a>,
         stride_detection_quality: u8,
         high_entropy_detection_quality: u8,
-        context_map_entropy: ContextMapEntropy<'a, Alloc>,
+        mut context_map_entropy: ContextMapEntropy<'a, Alloc>,
         best_strides: <Alloc as Allocator<u8>>::AllocatedMemory,
-        entropy_tally_scratch: find_stride::EntropyTally<Alloc>,
-        entropy_pyramid: find_stride::EntropyPyramid<Alloc>,
-    ) -> CommandQueue<'a, Alloc> {
+        mut entropy_tally_scratch: find_stride::EntropyTally<Alloc>,
+        mut entropy_pyramid: find_stride::EntropyPyramid<Alloc>,
+    ) -> Option<CommandQueue<'a, Alloc>> {
         // assume no more than 1/16 of the stream is block_types which may chop up literals
         // also there's the first btypel and a potential wrap around the ring buffer
-        let queue = allocate::<StaticCommand, _>(alloc, num_commands * 17 / 16 + 4);
-        CommandQueue {
+        let queue = match try_alloc_cell::<StaticCommand, _>(alloc, num_commands * 17 / 16 + 4) {
+            Some(queue) => queue,
+            None => {
+                // The queue owns these once it exists, so release them here instead.
+                context_map_entropy.free(alloc);
+                entropy_tally_scratch.free(alloc);
+                entropy_pyramid.free(alloc);
+                <Alloc as Allocator<u8>>::free_cell(alloc, best_strides);
+                return None;
+            }
+        };
+        Some(CommandQueue {
             mc: alloc,
             queue, // always need a spare command in case the ring buffer splits a literal into two
             pred_mode,
@@ -104,7 +114,7 @@ impl<'a, Alloc: BrotliAlloc> CommandQueue<'a, Alloc> {
             block_type_literal: 0,
             best_stride_index: 0,
             overfull: false,
-        }
+        })
     }
     fn full(&self) -> bool {
         self.loc == self.queue.len()
@@ -127,12 +137,14 @@ impl<'a, Alloc: BrotliAlloc> CommandQueue<'a, Alloc> {
             &mut Alloc,
         ),
     {
-        callback(
-            &mut self.pred_mode,
-            self.queue.slice_mut().split_at_mut(self.loc).0,
-            self.mb,
-            self.mc,
-        );
+        if !self.overfull {
+            callback(
+                &mut self.pred_mode,
+                self.queue.slice_mut().split_at_mut(self.loc).0,
+                self.mb,
+                self.mc,
+            );
+        }
         self.clear();
         self.entropy_tally_scratch.free(self.mc);
         self.entropy_pyramid.free(self.mc);
@@ -151,16 +163,21 @@ impl<'a, Alloc: BrotliAlloc> CommandQueue<'a, Alloc> {
 
 impl<'a, Alloc: BrotliAlloc> interface::CommandProcessor<'a> for CommandQueue<'a, Alloc> {
     fn push(&mut self, val: interface::Command<InputReference<'a>>) {
+        if self.overfull {
+            return;
+        }
         if self.full() {
-            let mut tmp = allocate::<StaticCommand, _>(self.mc, self.queue.slice().len() * 2);
-            tmp.slice_mut()
-                .split_at_mut(self.queue.slice().len())
-                .0
-                .clone_from_slice(self.queue.slice());
-            <Alloc as Allocator<StaticCommand>>::free_cell(
-                self.mc,
-                core::mem::replace(&mut self.queue, tmp),
-            );
+            let new_len = self.queue.slice().len() * 2;
+            if let Some(mut tmp) = try_alloc_cell::<StaticCommand, _>(self.mc, new_len) {
+                tmp.slice_mut()
+                    .split_at_mut(self.queue.slice().len())
+                    .0
+                    .clone_from_slice(self.queue.slice());
+                <Alloc as Allocator<StaticCommand>>::free_cell(
+                    self.mc,
+                    core::mem::replace(&mut self.queue, tmp),
+                );
+            }
         }
         if !self.full() {
             self.queue.slice_mut()[self.loc] = val.freeze();
@@ -429,7 +446,8 @@ fn LogMetaBlock<'a, Alloc: BrotliAlloc, Cb>(
     params: &BrotliEncoderParams,
     context_type: Option<ContextType>,
     callback: &mut Cb,
-) where
+) -> Option<()>
+where
     Cb: FnMut(
         &mut interface::PredictionModeContextMap<InputReferenceMut>,
         &mut [interface::StaticCommand],
@@ -499,8 +517,14 @@ fn LogMetaBlock<'a, Alloc: BrotliAlloc, Cb>(
     let mut entropy_tally_scratch;
     let mut entropy_pyramid;
     if params.stride_detection_quality == 1 || params.stride_detection_quality == 2 {
-        entropy_tally_scratch = find_stride::EntropyTally::<Alloc>::new(alloc, None);
-        entropy_pyramid = find_stride::EntropyPyramid::<Alloc>::new(alloc);
+        entropy_tally_scratch = find_stride::EntropyTally::<Alloc>::try_new(alloc, None)?;
+        entropy_pyramid = match find_stride::EntropyPyramid::<Alloc>::try_new(alloc) {
+            Some(entropy_pyramid) => entropy_pyramid,
+            None => {
+                entropy_tally_scratch.free(alloc);
+                return None;
+            }
+        };
         entropy_pyramid.populate(input0, input1, &mut entropy_tally_scratch);
     } else {
         entropy_tally_scratch = find_stride::EntropyTally::<Alloc>::disabled_placeholder(alloc);
@@ -518,29 +542,51 @@ fn LogMetaBlock<'a, Alloc: BrotliAlloc, Cb>(
     );
     let mut best_strides = alloc_default::<u8, Alloc>();
     if params.stride_detection_quality > 2 {
-        let mut stride_selector =
-            stride_eval::StrideEval::<Alloc>::new(alloc, input, &prediction_mode, params);
-        process_command_queue(
-            &mut stride_selector,
-            input,
-            commands,
-            dist_cache,
-            *recoder_state,
-            &block_type,
-            params,
-            context_type,
-        );
-        let ntypes = stride_selector.num_types();
-        best_strides = allocate::<u8, _>(stride_selector.alloc(), ntypes);
-        stride_selector.choose_stride(best_strides.slice_mut());
+        let chosen = (|| {
+            let mut stride_selector =
+                stride_eval::StrideEval::<Alloc>::try_new(alloc, input, &prediction_mode, params)?;
+            process_command_queue(
+                &mut stride_selector,
+                input,
+                commands,
+                dist_cache,
+                *recoder_state,
+                &block_type,
+                params,
+                context_type,
+            );
+            if stride_selector.allocation_failed() {
+                return None;
+            }
+            let ntypes = stride_selector.num_types();
+            let mut strides = try_alloc_cell::<u8, _>(stride_selector.alloc(), ntypes)?;
+            stride_selector.choose_stride(strides.slice_mut());
+            Some(strides)
+        })();
+        match chosen {
+            Some(strides) => best_strides = strides,
+            None => {
+                entropy_tally_scratch.free(alloc);
+                entropy_pyramid.free(alloc);
+                return None;
+            }
+        }
     }
-    let mut context_map_entropy = ContextMapEntropy::<Alloc>::new(
+    let mut context_map_entropy = match ContextMapEntropy::<Alloc>::try_new(
         alloc,
         input,
         entropy_pyramid.stride_last_level_range(),
         prediction_mode,
         params.cdf_adaptation_detection,
-    );
+    ) {
+        Some(context_map_entropy) => context_map_entropy,
+        None => {
+            <Alloc as Allocator<u8>>::free_cell(alloc, best_strides);
+            entropy_tally_scratch.free(alloc);
+            entropy_pyramid.free(alloc);
+            return None;
+        }
+    };
     if params.cdf_adaptation_detection != 0 {
         process_command_queue(
             &mut context_map_entropy,
@@ -583,13 +629,22 @@ fn LogMetaBlock<'a, Alloc: BrotliAlloc, Cb>(
         best_speed_log("Stride", &stride_speed, &bcost);
         best_speed_log("StrideCombined", &combined_speed, &ccost);
     }
-    let mut prior_selector = prior_eval::PriorEval::<Alloc>::new(
+    let mut prior_selector = match prior_eval::PriorEval::<Alloc>::try_new(
         alloc,
         input,
         entropy_pyramid.stride_last_level_range(),
         context_map_entropy.take_prediction_mode(),
         params,
-    );
+    ) {
+        Some(prior_selector) => prior_selector,
+        None => {
+            context_map_entropy.free(alloc);
+            <Alloc as Allocator<u8>>::free_cell(alloc, best_strides);
+            entropy_tally_scratch.free(alloc);
+            entropy_pyramid.free(alloc);
+            return None;
+        }
+    };
     if params.prior_bitmask_detection != 0 {
         process_command_queue(
             &mut prior_selector,
@@ -605,7 +660,7 @@ fn LogMetaBlock<'a, Alloc: BrotliAlloc, Cb>(
     }
     let prediction_mode = prior_selector.take_prediction_mode();
     prior_selector.free(alloc);
-    let mut command_queue = CommandQueue::new(
+    let mut command_queue = CommandQueue::try_new(
         alloc,
         commands.len(),
         prediction_mode,
@@ -616,7 +671,7 @@ fn LogMetaBlock<'a, Alloc: BrotliAlloc, Cb>(
         best_strides,
         entropy_tally_scratch,
         entropy_pyramid,
-    );
+    )?;
 
     *recoder_state = process_command_queue(
         &mut command_queue,
@@ -628,7 +683,8 @@ fn LogMetaBlock<'a, Alloc: BrotliAlloc, Cb>(
         params,
         context_type,
     );
-    command_queue.free(callback).unwrap();
+    // An overfull queue means a command buffer could not grow.
+    command_queue.free(callback).ok()
     //   ::std::io::stderr().write(input0).unwrap();
     //   ::std::io::stderr().write(input1).unwrap();
 }
@@ -2097,7 +2153,7 @@ where
             params,
             Some(literal_context_mode),
             callback,
-        );
+        )?;
     }
     let mut pos: usize = start_pos;
     let num_distance_symbols = params.dist.alphabet_size;
@@ -2389,7 +2445,8 @@ pub(crate) fn store_meta_block_trivial<Alloc: BrotliAlloc, Cb>(
     storage_ix: &mut usize,
     storage: &mut [u8],
     f: &mut Cb,
-) where
+) -> Option<()>
+where
     Cb: FnMut(
         &mut interface::PredictionModeContextMap<InputReferenceMut>,
         &mut [interface::StaticCommand],
@@ -2410,7 +2467,7 @@ pub(crate) fn store_meta_block_trivial<Alloc: BrotliAlloc, Cb>(
             params,
             Some(ContextType::CONTEXT_LSB6),
             f,
-        );
+        )?;
     }
     let mut lit_histo: HistogramLiteral = HistogramLiteral::default();
     let mut cmd_histo: HistogramCommand = HistogramCommand::default();
@@ -2490,6 +2547,7 @@ pub(crate) fn store_meta_block_trivial<Alloc: BrotliAlloc, Cb>(
     if is_last {
         JumpToByteBoundary(storage_ix, storage);
     }
+    Some(())
 }
 
 fn StoreStaticCommandHuffmanTree(storage_ix: &mut usize, storage: &mut [u8]) {
@@ -2640,7 +2698,7 @@ where
             params,
             Some(ContextType::CONTEXT_LSB6),
             cb,
-        );
+        )?;
     }
     let num_distance_symbols = params.dist.alphabet_size;
     let distance_alphabet_bits = Log2FloorNonZero(u64::from(num_distance_symbols) - 1) + 1;
@@ -2816,7 +2874,8 @@ pub(crate) fn store_uncompressed_meta_block<Cb, Alloc: BrotliAlloc>(
     storage: &mut [u8],
     suppress_meta_block_logging: bool,
     cb: &mut Cb,
-) where
+) -> Option<()>
+where
     Cb: FnMut(
         &mut interface::PredictionModeContextMap<InputReferenceMut>,
         &mut [StaticCommand],
@@ -2854,13 +2913,14 @@ pub(crate) fn store_uncompressed_meta_block<Cb, Alloc: BrotliAlloc>(
             params,
             None,
             cb,
-        );
+        )?;
     }
     if is_final_block {
         BrotliWriteBits(1u8, 1u64, storage_ix, storage);
         BrotliWriteBits(1u8, 1u64, storage_ix, storage);
         JumpToByteBoundary(storage_ix, storage);
     }
+    Some(())
 }
 
 pub fn BrotliStoreSyncMetaBlock(storage_ix: &mut usize, storage: &mut [u8]) {

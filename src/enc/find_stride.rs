@@ -5,7 +5,7 @@ use super::input_pair::{InputPair, InputReference};
 use super::interface;
 use super::util::FastLog2;
 use crate::memory as alloc;
-use crate::memory::{alloc_if, allocate};
+use crate::memory::try_alloc_cell;
 use crate::memory::{SliceWrapper, SliceWrapperMut};
 // float32 doesn't have enough resolution for blocks of data more than 3.5 megs
 pub type floatY = f64;
@@ -39,10 +39,20 @@ pub struct EntropyBucketPopulation<AllocU32: alloc::Allocator<u32>> {
 
 impl<AllocU32: alloc::Allocator<u32>> EntropyBucketPopulation<AllocU32> {
     pub fn new(m32: &mut AllocU32) -> Self {
+        Self::try_new(m32).expect("failed to allocate entropy bucket population")
+    }
+    /// Returns `None` if the allocator cannot supply the bucket table.
+    pub fn try_new(m32: &mut AllocU32) -> Option<Self> {
         let size = 256 * 256;
+        Some(EntropyBucketPopulation::<AllocU32> {
+            cached_bit_entropy: 0.0,
+            bucket_populations: try_alloc_cell(m32, size)?,
+        })
+    }
+    fn empty() -> Self {
         EntropyBucketPopulation::<AllocU32> {
             cached_bit_entropy: 0.0,
-            bucket_populations: allocate(m32, size),
+            bucket_populations: AllocU32::AllocatedMemory::default(),
         }
     }
     pub fn free(&mut self, m32: &mut AllocU32) {
@@ -303,72 +313,22 @@ impl<AllocU32: alloc::Allocator<u32>> EntropyPyramid<AllocU32> {
         }
     }
     pub fn new(m32: &mut AllocU32) -> Self {
+        Self::try_new(m32).expect("failed to allocate entropy pyramid")
+    }
+    /// Returns `None`, with nothing left allocated, if any bucket table cannot be allocated.
+    pub fn try_new(m32: &mut AllocU32) -> Option<Self> {
         let size = 256 * 256;
-        EntropyPyramid::<AllocU32> {
-            pop: [
-                EntropyBucketPopulation::<AllocU32> {
-                    cached_bit_entropy: 0.0,
-                    bucket_populations: allocate(m32, size),
-                },
-                EntropyBucketPopulation::<AllocU32> {
-                    cached_bit_entropy: 0.0,
-                    bucket_populations: allocate(m32, size),
-                },
-                EntropyBucketPopulation::<AllocU32> {
-                    cached_bit_entropy: 0.0,
-                    bucket_populations: allocate(m32, size),
-                },
-                EntropyBucketPopulation::<AllocU32> {
-                    cached_bit_entropy: 0.0,
-                    bucket_populations: allocate(m32, size),
-                },
-                EntropyBucketPopulation::<AllocU32> {
-                    cached_bit_entropy: 0.0,
-                    bucket_populations: allocate(m32, size),
-                },
-                EntropyBucketPopulation::<AllocU32> {
-                    cached_bit_entropy: 0.0,
-                    bucket_populations: allocate(m32, size),
-                },
-                EntropyBucketPopulation::<AllocU32> {
-                    cached_bit_entropy: 0.0,
-                    bucket_populations: allocate(m32, size),
-                },
-                EntropyBucketPopulation::<AllocU32> {
-                    cached_bit_entropy: 0.0,
-                    bucket_populations: allocate(m32, size),
-                },
-                EntropyBucketPopulation::<AllocU32> {
-                    cached_bit_entropy: 0.0,
-                    bucket_populations: allocate(m32, size),
-                },
-                EntropyBucketPopulation::<AllocU32> {
-                    cached_bit_entropy: 0.0,
-                    bucket_populations: allocate(m32, size),
-                },
-                EntropyBucketPopulation::<AllocU32> {
-                    cached_bit_entropy: 0.0,
-                    bucket_populations: allocate(m32, size),
-                },
-                EntropyBucketPopulation::<AllocU32> {
-                    cached_bit_entropy: 0.0,
-                    bucket_populations: allocate(m32, size),
-                },
-                EntropyBucketPopulation::<AllocU32> {
-                    cached_bit_entropy: 0.0,
-                    bucket_populations: allocate(m32, size),
-                },
-                EntropyBucketPopulation::<AllocU32> {
-                    cached_bit_entropy: 0.0,
-                    bucket_populations: allocate(m32, size),
-                },
-                EntropyBucketPopulation::<AllocU32> {
-                    cached_bit_entropy: 0.0,
-                    bucket_populations: allocate(m32, size),
-                },
-            ],
-            stride: [0; NUM_NODES],
+        let mut ret = Self::disabled_placeholder(m32);
+        for index in 0..ret.pop.len() {
+            match try_alloc_cell(m32, size) {
+                Some(populations) => ret.pop[index].bucket_populations = populations,
+                None => {
+                    ret.free(m32);
+                    return None;
+                }
+            }
         }
+        Some(ret)
     }
     pub fn bit_cost_of_literals(
         &mut self,
@@ -672,47 +632,43 @@ impl<AllocU32: alloc::Allocator<u32>> EntropyPyramid<AllocU32> {
 
 impl<AllocU32: alloc::Allocator<u32>> EntropyTally<AllocU32> {
     pub fn new(m32: &mut AllocU32, max_stride_arg: Option<u8>) -> EntropyTally<AllocU32> {
+        Self::try_new(m32, max_stride_arg).expect("failed to allocate entropy tally")
+    }
+    /// Returns `None`, with nothing left allocated, if any bucket table cannot be allocated.
+    pub fn try_new(
+        m32: &mut AllocU32,
+        max_stride_arg: Option<u8>,
+    ) -> Option<EntropyTally<AllocU32>> {
         let size = 256 * 256;
         let max_stride = max_stride_arg.unwrap_or(NUM_STRIDES as u8);
+        let mut ret = Self::disabled_placeholder(m32);
+        for index in 0..ret.pop.len() {
+            if max_stride as usize <= index {
+                break;
+            }
+            match try_alloc_cell(m32, size) {
+                Some(populations) => ret.pop[index].bucket_populations = populations,
+                None => {
+                    ret.free(m32);
+                    return None;
+                }
+            }
+        }
+        Some(ret)
+    }
+    pub fn disabled_placeholder(_m32: &mut AllocU32) -> EntropyTally<AllocU32> {
         EntropyTally::<AllocU32> {
             pop: [
-                EntropyBucketPopulation {
-                    cached_bit_entropy: 0.0,
-                    bucket_populations: alloc_if(max_stride > 0, m32, size),
-                },
-                EntropyBucketPopulation {
-                    cached_bit_entropy: 0.0,
-                    bucket_populations: alloc_if(max_stride > 1, m32, size),
-                },
-                EntropyBucketPopulation {
-                    cached_bit_entropy: 0.0,
-                    bucket_populations: alloc_if(max_stride > 2, m32, size),
-                },
-                EntropyBucketPopulation {
-                    cached_bit_entropy: 0.0,
-                    bucket_populations: alloc_if(max_stride > 3, m32, size),
-                },
-                EntropyBucketPopulation {
-                    cached_bit_entropy: 0.0,
-                    bucket_populations: alloc_if(max_stride > 4, m32, size),
-                },
-                EntropyBucketPopulation {
-                    cached_bit_entropy: 0.0,
-                    bucket_populations: alloc_if(max_stride > 5, m32, size),
-                },
-                EntropyBucketPopulation {
-                    cached_bit_entropy: 0.0,
-                    bucket_populations: alloc_if(max_stride > 6, m32, size),
-                },
-                EntropyBucketPopulation {
-                    cached_bit_entropy: 0.0,
-                    bucket_populations: alloc_if(max_stride > 7, m32, size),
-                },
+                EntropyBucketPopulation::empty(),
+                EntropyBucketPopulation::empty(),
+                EntropyBucketPopulation::empty(),
+                EntropyBucketPopulation::empty(),
+                EntropyBucketPopulation::empty(),
+                EntropyBucketPopulation::empty(),
+                EntropyBucketPopulation::empty(),
+                EntropyBucketPopulation::empty(),
             ],
         }
-    }
-    pub fn disabled_placeholder(m32: &mut AllocU32) -> EntropyTally<AllocU32> {
-        Self::new(m32, Some(0))
     }
     fn observe_input_stream(&mut self, input0: &[u8], input1: &[u8]) {
         let mut priors = [0u8; NUM_STRIDES];

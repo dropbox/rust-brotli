@@ -7,7 +7,7 @@ use super::ir_interpret::{push_base, IRInterpreter};
 use super::prior_eval::DEFAULT_SPEED;
 use super::util::{floatX, FastLog2u16};
 use crate::memory as alloc;
-use crate::memory::{alloc_default, allocate};
+use crate::memory::{alloc_default, try_alloc_cell};
 use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
 const NIBBLE_PRIOR_SIZE: usize = 16;
 pub const STRIDE_PRIOR_SIZE: usize = 256 * 256 * NIBBLE_PRIOR_SIZE * 2;
@@ -104,6 +104,7 @@ pub struct StrideEval<
     cur_score_epoch: usize,
     stride_speed: [(u16, u16); 2],
     cur_stride: u8,
+    allocation_failed: bool,
 }
 
 impl<'a, Alloc: alloc::Allocator<u16> + alloc::Allocator<u32> + alloc::Allocator<floatX> + 'a>
@@ -115,7 +116,16 @@ impl<'a, Alloc: alloc::Allocator<u16> + alloc::Allocator<u32> + alloc::Allocator
         prediction_mode: &'a interface::PredictionModeContextMap<InputReferenceMut<'a>>,
         params: &BrotliEncoderParams,
     ) -> Self {
-        let do_alloc = true;
+        Self::try_new(alloc, input, prediction_mode, params)
+            .expect("failed to allocate stride evaluation buffers")
+    }
+    /// Returns `None` if the allocator cannot supply the score and prior tables.
+    pub fn try_new(
+        alloc: &'a mut Alloc,
+        input: InputPair<'a>,
+        prediction_mode: &'a interface::PredictionModeContextMap<InputReferenceMut<'a>>,
+        params: &BrotliEncoderParams,
+    ) -> Option<Self> {
         let mut stride_speed = prediction_mode.stride_context_speed();
         if stride_speed[0] == (0, 0) {
             stride_speed[0] = params.literal_adaptation[0]
@@ -129,34 +139,7 @@ impl<'a, Alloc: alloc::Allocator<u16> + alloc::Allocator<u32> + alloc::Allocator
         if stride_speed[1] == (0, 0) {
             stride_speed[1] = stride_speed[0];
         }
-        let score = if do_alloc {
-            allocate::<floatX, _>(alloc, 8 * 4) // FIXME make this bigger than just 4
-        } else {
-            alloc_default::<floatX, Alloc>()
-        };
-        let stride_priors = if do_alloc {
-            [
-                allocate::<u16, _>(alloc, STRIDE_PRIOR_SIZE),
-                allocate::<u16, _>(alloc, STRIDE_PRIOR_SIZE),
-                allocate::<u16, _>(alloc, STRIDE_PRIOR_SIZE),
-                allocate::<u16, _>(alloc, STRIDE_PRIOR_SIZE),
-                allocate::<u16, _>(alloc, STRIDE_PRIOR_SIZE),
-                allocate::<u16, _>(alloc, STRIDE_PRIOR_SIZE),
-                allocate::<u16, _>(alloc, STRIDE_PRIOR_SIZE),
-                allocate::<u16, _>(alloc, STRIDE_PRIOR_SIZE),
-            ]
-        } else {
-            [
-                alloc_default::<u16, Alloc>(),
-                alloc_default::<u16, Alloc>(),
-                alloc_default::<u16, Alloc>(),
-                alloc_default::<u16, Alloc>(),
-                alloc_default::<u16, Alloc>(),
-                alloc_default::<u16, Alloc>(),
-                alloc_default::<u16, Alloc>(),
-                alloc_default::<u16, Alloc>(),
-            ]
-        };
+        // Drop frees whatever was allocated if a later allocation fails.
         let mut ret = StrideEval::<Alloc> {
             input,
             context_map: prediction_mode,
@@ -165,14 +148,21 @@ impl<'a, Alloc: alloc::Allocator<u16> + alloc::Allocator<u32> + alloc::Allocator
             cur_stride: 1,
             cur_score_epoch: 0,
             local_byte_offset: 0,
-            stride_priors,
-            score,
+            stride_priors: Default::default(),
+            score: alloc_default::<floatX, Alloc>(),
             stride_speed,
+            allocation_failed: false,
         };
+        ret.score = try_alloc_cell::<floatX, _>(ret.alloc, 8 * 4)?; // FIXME make this bigger than just 4
         for stride_prior in ret.stride_priors.iter_mut() {
+            *stride_prior = try_alloc_cell::<u16, _>(ret.alloc, STRIDE_PRIOR_SIZE)?;
             local_init_cdfs(stride_prior.slice_mut());
         }
-        ret
+        Some(ret)
+    }
+    /// Whether growing the score table failed; the scores are then incomplete.
+    pub fn allocation_failed(&self) -> bool {
+        self.allocation_failed
     }
     pub fn alloc(&mut self) -> &mut Alloc {
         self.alloc
@@ -266,10 +256,19 @@ impl<'a, Alloc: alloc::Allocator<u16> + alloc::Allocator<u32> + alloc::Allocator
     fn update_block_type(&mut self, new_type: u8, stride: u8) {
         self.block_type = new_type;
         self.cur_stride = stride;
-        self.cur_score_epoch += 1;
-        if self.cur_score_epoch * 8 + 7 >= self.score.slice().len() {
+        if self.allocation_failed {
+            return;
+        }
+        if (self.cur_score_epoch + 1) * 8 + 7 >= self.score.slice().len() {
             let new_len = self.score.slice().len() * 2;
-            let mut new_score = allocate::<floatX, _>(self.alloc, new_len);
+            let mut new_score = match try_alloc_cell::<floatX, _>(self.alloc, new_len) {
+                Some(new_score) => new_score,
+                None => {
+                    // Keep scoring into the current epoch so indexing stays in bounds.
+                    self.allocation_failed = true;
+                    return;
+                }
+            };
             for (src, dst) in self.score.slice().iter().zip(
                 new_score
                     .slice_mut()
@@ -284,6 +283,7 @@ impl<'a, Alloc: alloc::Allocator<u16> + alloc::Allocator<u32> + alloc::Allocator
                 core::mem::replace(&mut self.score, new_score),
             );
         }
+        self.cur_score_epoch += 1;
     }
     fn block_type(&self) -> u8 {
         self.block_type
