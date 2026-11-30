@@ -33,7 +33,7 @@ def main():
 
     def trial(phase, even, odd):
         result = subprocess.run(
-            [str(binary), str(args.file), str(even), str(odd)],
+            [str(binary), "--count-only", str(args.file), str(even), str(odd)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,

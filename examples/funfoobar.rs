@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::error::Error;
 use std::ffi::OsStr;
 use std::io::Write;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::{env, fs, io, mem, process};
@@ -13,13 +14,14 @@ use alloc_stdlib::heap_alloc::WrapBox;
 use brotli::enc::backward_references::UnionHasher;
 use brotli::enc::{
     compress_multi_no_threadpool, BrotliAlloc, BrotliEncoderMaxCompressedSizeMulti,
-    BrotliEncoderParams, Owned, SendAlloc, StandardAlloc,
+    BrotliEncoderParams, BrotliEncoderThreadError, Owned, SendAlloc, StandardAlloc,
 };
-use brotli::Allocator;
+use brotli::{Allocator, SliceWrapper};
 
 const WORKERS: usize = 2;
-const USAGE: &str = "funfoobar <file> <even-countdown> <odd-countdown>\n\
-    Writes compressed data to stdout and the first winner to stderr. A zero countdown is disabled.";
+const USAGE: &str = "funfoobar [--count-only] <file> <even-countdown> <odd-countdown>\n\
+    Prints the winner to stderr and fails its allocation. A zero countdown is disabled.\n\
+    Use --count-only to keep the allocation and write compressed data to stdout.";
 
 thread_local! {
     static ALLOCATIONS_LEFT: Cell<Option<u64>> = Cell::new(None);
@@ -29,13 +31,14 @@ struct Race {
     start: Barrier,
     countdowns: [AtomicU64; WORKERS],
     announced: Mutex<bool>,
+    fail_on_winner: bool,
 }
 
 impl Race {
-    fn tick(&self, worker: usize, previous: u64) {
+    fn tick(&self, worker: usize, previous: u64) -> bool {
         if previous > 1 {
             self.countdowns[worker].fetch_sub(1, Ordering::Relaxed);
-            return;
+            return false;
         }
 
         // Decide the winner in the same critical section as the decrement to zero.
@@ -45,9 +48,13 @@ impl Race {
             *announced = true;
             drop(announced);
             eprintln!("{}", if worker == 0 { "foo" } else { "Bar" });
+            return true;
         }
+        false
     }
 }
+
+struct ShortAllocation;
 
 struct RaceAllocator {
     worker: usize,
@@ -59,23 +66,28 @@ impl<T: Clone + Default> Allocator<T> for RaceAllocator {
     type AllocatedMemory = WrapBox<T>;
 
     fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory {
-        if len == 0 || mem::size_of::<T>() == 0 {
-            return self.inner.alloc_cell(len);
-        }
-
-        ALLOCATIONS_LEFT.with(|left| {
-            // Each worker owns one countdown. Start both at their first allocation.
-            let previous = left.get().unwrap_or_else(|| {
-                self.race.start.wait();
-                self.race.countdowns[self.worker].load(Ordering::Relaxed)
-            });
-            let memory = self.inner.alloc_cell(len);
-            left.set(Some(previous.saturating_sub(1)));
-            if previous != 0 {
-                self.race.tick(self.worker, previous);
-            }
-            memory
-        })
+        let memory = if len == 0 || mem::size_of::<T>() == 0 {
+            self.inner.alloc_cell(len)
+        } else {
+            ALLOCATIONS_LEFT.with(|left| {
+                // Each worker owns one countdown. Start both at their first allocation.
+                let previous = left.get().unwrap_or_else(|| {
+                    self.race.start.wait();
+                    self.race.countdowns[self.worker].load(Ordering::Relaxed)
+                });
+                let memory = self.inner.alloc_cell(len);
+                left.set(Some(previous.saturating_sub(1)));
+                if previous != 0
+                    && self.race.tick(self.worker, previous)
+                    && self.race.fail_on_winner
+                {
+                    WrapBox::default()
+                } else {
+                    memory
+                }
+            })
+        };
+        memory
     }
 
     fn free_cell(&mut self, memory: Self::AllocatedMemory) {
@@ -91,7 +103,11 @@ fn countdown(arg: &OsStr) -> Result<u64, Box<dyn Error>> {
 
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let (file, even, odd) = match args.as_slice() {
+    let (fail_on_winner, args) = match args.as_slice() {
+        [flag, rest @ ..] if flag == "--count-only" => (false, rest),
+        args => (true, args),
+    };
+    let (file, even, odd) = match args {
         [help] if help == "--help" || help == "-h" => {
             println!("{USAGE}");
             return Ok(());
@@ -107,6 +123,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         start: Barrier::new(WORKERS),
         countdowns: [AtomicU64::new(even), AtomicU64::new(odd)],
         announced: Mutex::new(false),
+        fail_on_winner,
     });
     let allocator = |worker| {
         SendAlloc::new(
@@ -118,13 +135,25 @@ fn run() -> Result<(), Box<dyn Error>> {
             UnionHasher::Uninit,
         )
     };
-    let written = compress_multi_no_threadpool(
-        &BrotliEncoderParams::default(),
-        &mut input,
-        &mut output,
-        &mut [allocator(0), allocator(1)],
-    )
-    .map_err(|error| format!("compression failed ({error:?})"))?;
+    // The last worker runs on this thread. A spawned worker's unwind instead
+    // arrives in ThreadExecError after the compressor joins the workers.
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        compress_multi_no_threadpool(
+            &BrotliEncoderParams::default(),
+            &mut input,
+            &mut output,
+            &mut [allocator(0), allocator(1)],
+        )
+    }));
+    let written = match result {
+        Err(payload) | Ok(Err(BrotliEncoderThreadError::ThreadExecError(payload)))
+            if payload.is::<ShortAllocation>() =>
+        {
+            return Err("compression stopped after an allocation returned too few elements".into());
+        }
+        Ok(result) => result.map_err(|error| format!("compression failed ({error:?})"))?,
+        Err(payload) => resume_unwind(payload),
+    };
     let stdout = io::stdout();
     let mut writer = stdout.lock();
     writer.write_all(&output[..written])?;
