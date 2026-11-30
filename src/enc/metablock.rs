@@ -6,7 +6,7 @@ use super::super::alloc::{Allocator, SliceWrapper, SliceWrapperMut};
 use super::backward_references::BrotliEncoderParams;
 use super::bit_cost::{BitsEntropy, BrotliPopulationCost};
 use super::block_split::BlockSplit;
-use super::block_splitter::BrotliSplitBlock;
+use super::block_splitter::try_split_block;
 use super::brotli_bit_stream::MetaBlockSplit;
 use super::cluster::BrotliClusterHistograms;
 use super::combined_alloc::BrotliAlloc;
@@ -146,6 +146,41 @@ pub fn BrotliBuildMetaBlock<Alloc: BrotliAlloc>(
     dst_scratch_space: &mut <HistogramDistance as CostAccessors>::i32vec,
     mb: &mut MetaBlockSplit<Alloc>,
 ) {
+    try_build_meta_block(
+        alloc,
+        ringbuffer,
+        pos,
+        mask,
+        params,
+        prev_byte,
+        prev_byte2,
+        cmds,
+        num_commands,
+        literal_context_mode,
+        lit_scratch_space,
+        cmd_scratch_space,
+        dst_scratch_space,
+        mb,
+    )
+    .expect("failed to allocate meta-block buffers");
+}
+
+pub(crate) fn try_build_meta_block<Alloc: BrotliAlloc>(
+    alloc: &mut Alloc,
+    ringbuffer: &[u8],
+    pos: usize,
+    mask: usize,
+    params: &mut BrotliEncoderParams,
+    prev_byte: u8,
+    prev_byte2: u8,
+    cmds: &mut [Command],
+    num_commands: usize,
+    literal_context_mode: ContextType,
+    lit_scratch_space: &mut <HistogramLiteral as CostAccessors>::i32vec,
+    cmd_scratch_space: &mut <HistogramCommand as CostAccessors>::i32vec,
+    dst_scratch_space: &mut <HistogramDistance as CostAccessors>::i32vec,
+    mb: &mut MetaBlockSplit<Alloc>,
+) -> Option<()> {
     static kMaxNumberOfHistograms: usize = 256usize;
     let mut distance_histograms: <Alloc as Allocator<HistogramDistance>>::AllocatedMemory;
     let mut literal_histograms: <Alloc as Allocator<HistogramLiteral>>::AllocatedMemory;
@@ -206,7 +241,7 @@ pub fn BrotliBuildMetaBlock<Alloc: BrotliAlloc>(
         }
         RecomputeDistancePrefixes(cmds, num_commands, &orig_params.dist, &params.dist);
     }
-    BrotliSplitBlock(
+    try_split_block(
         alloc,
         cmds,
         num_commands,
@@ -220,7 +255,7 @@ pub fn BrotliBuildMetaBlock<Alloc: BrotliAlloc>(
         &mut mb.literal_split,
         &mut mb.command_split,
         &mut mb.distance_split,
-    );
+    )?;
     if params.disable_literal_context_modeling == 0 {
         literal_context_multiplier = (1i32 << 6) as usize;
         literal_context_modes = allocate::<ContextType, _>(alloc, mb.literal_split.num_types);
@@ -298,6 +333,7 @@ pub fn BrotliBuildMetaBlock<Alloc: BrotliAlloc>(
         mb.distance_context_map.slice_mut(),
     );
     <Alloc as Allocator<HistogramDistance>>::free_cell(alloc, distance_histograms);
+    Some(())
 }
 
 /*

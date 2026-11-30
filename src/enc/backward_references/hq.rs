@@ -10,7 +10,7 @@ use super::{
     fix_unbroken_len, kDistanceCacheIndex, kDistanceCacheOffset, kInvalidMatch, AnyHasher,
     BrotliEncoderParams,
 };
-use crate::enc::combined_alloc::alloc_or_default;
+use crate::enc::combined_alloc::try_allocate;
 use crate::enc::command::{
     combine_length_codes, BrotliDistanceParams, Command, GetCopyLengthCode, GetInsertLengthCode,
     PrefixEncodeCopyDistance,
@@ -199,15 +199,6 @@ impl Default for StartPosQueue {
             idx_: 0,
         }
     }
-}
-
-fn try_allocate<T, A: Allocator<T>>(alloc: &mut A, len: usize) -> Option<A::AllocatedMemory> {
-    let memory = alloc_or_default(alloc, len);
-    if memory.len() < len {
-        alloc.free_cell(memory);
-        return None;
-    }
-    Some(memory)
 }
 
 impl<AllocF: Allocator<floatX>> ZopfliCostModel<AllocF> {
