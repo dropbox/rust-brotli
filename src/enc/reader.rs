@@ -21,7 +21,7 @@ use super::encode::{
 };
 use super::interface;
 #[cfg(feature = "std")]
-use crate::memory::allocate;
+use crate::memory::try_alloc_cell;
 
 #[cfg(feature = "std")]
 pub struct CompressorReaderCustomAlloc<R: Read, BufferType: SliceWrapperMut<u8>, Alloc: BrotliAlloc>(
@@ -75,10 +75,12 @@ pub struct CompressorReader<R: Read>(
 impl<R: Read> CompressorReader<R> {
     pub fn new(r: R, buffer_size: usize, q: u32, lgwin: u32) -> Self {
         let mut alloc = StandardAlloc::default();
-        let buffer = allocate::<u8, _>(
+        let buffer = try_alloc_cell::<u8, _>(
             &mut alloc,
             if buffer_size == 0 { 4096 } else { buffer_size },
-        );
+        )
+        // StandardAlloc aborts on exhaustion rather than returning a short buffer.
+        .expect("failed to allocate the compression buffer");
         CompressorReader::<R>(CompressorReaderCustomAlloc::new(r, buffer, alloc, q, lgwin))
     }
 
