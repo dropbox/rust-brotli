@@ -520,9 +520,13 @@ implement_allocator!(
     alloc_zn
 );
 
-/// Helper function to allocate memory with the given allocator (may crash if the `len` is 0).
+/// Allocates memory, using default empty memory for a zero-length request.
 pub(crate) fn allocate<T, A: Allocator<T>>(alloc: &mut A, len: usize) -> A::AllocatedMemory {
-    A::alloc_cell(alloc, len)
+    if len == 0 {
+        alloc_default::<T, A>()
+    } else {
+        A::alloc_cell(alloc, len)
+    }
 }
 
 /// Helper function to create an empty allocator object
