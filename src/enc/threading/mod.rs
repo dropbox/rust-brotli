@@ -337,7 +337,7 @@ fn get_range(thread_index: usize, num_threads: usize, file_size: usize) -> Range
 }
 
 fn compress_part<Alloc: BrotliAlloc + Send + 'static, SliceW: SliceWrapper<u8>>(
-    hasher: UnionHasher<Alloc>,
+    mut hasher: UnionHasher<Alloc>,
     thread_index: usize,
     num_threads: usize,
     input_and_params: &(SliceW, BrotliEncoderParams),
@@ -347,10 +347,16 @@ where
     <Alloc as Allocator<u8>>::AllocatedMemory: Send + 'static,
 {
     let mut range = get_range(thread_index, num_threads, input_and_params.0.len());
-    let mut mem = allocate::<u8, _>(
-        &mut alloc,
-        BrotliEncoderMaxCompressedSize(range.end - range.start),
-    );
+    let out_capacity = BrotliEncoderMaxCompressedSize(range.end - range.start);
+    let mut mem = allocate::<u8, _>(&mut alloc, out_capacity);
+    if mem.len() < out_capacity {
+        <Alloc as Allocator<u8>>::free_cell(&mut alloc, mem);
+        hasher.free(&mut alloc);
+        return CompressionThreadResult {
+            compressed: Err(BrotliEncoderThreadError::InsufficientOutputSpace),
+            alloc,
+        };
+    }
     let mut state = BrotliEncoderStateStruct::new(alloc);
     state.params = input_and_params.1.clone();
     if thread_index != 0 {

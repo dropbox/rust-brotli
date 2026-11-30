@@ -19,6 +19,48 @@ impl SliceWrapper<u8> for TestSlice {
     }
 }
 
+#[derive(Default)]
+struct MissingOutputAllocator {
+    allocations: usize,
+}
+
+impl<T: Clone + Default> Allocator<T> for MissingOutputAllocator {
+    type AllocatedMemory = <StandardAlloc as Allocator<T>>::AllocatedMemory;
+
+    fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory {
+        self.allocations += 1;
+        if self.allocations == 1 {
+            Self::AllocatedMemory::default()
+        } else {
+            StandardAlloc::default().alloc_cell(len)
+        }
+    }
+
+    fn free_cell(&mut self, memory: Self::AllocatedMemory) {
+        StandardAlloc::default().free_cell(memory);
+    }
+}
+
+impl BrotliAlloc for MissingOutputAllocator {}
+
+#[test]
+fn compress_part_rejects_missing_output_buffer() {
+    let input = (TestSlice(b"test input"), BrotliEncoderParams::default());
+    let result = compress_part(
+        UnionHasher::Uninit,
+        0,
+        1,
+        &input,
+        MissingOutputAllocator::default(),
+    );
+
+    assert!(matches!(
+        result.compressed,
+        Err(BrotliEncoderThreadError::InsufficientOutputSpace)
+    ));
+    assert_eq!(result.alloc.allocations, 1);
+}
+
 struct CountingJoinable {
     result: Option<Result<CompressionThreadResult<StandardAlloc>, BrotliEncoderThreadError>>,
     joined_count: &'static AtomicUsize,
