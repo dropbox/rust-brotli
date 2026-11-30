@@ -68,13 +68,21 @@ const BUCKET_BITS: usize = 17;
 
 pub struct H10Buckets<AllocU32: Allocator<u32>>(AllocU32::AllocatedMemory);
 
+impl<AllocU32: Allocator<u32>> H10Buckets<AllocU32> {
+    fn try_new(m: &mut AllocU32, initializer: u32) -> Option<Self> {
+        let mut buckets = Self::new_uninit(m);
+        if buckets.slice().len() < 1 << BUCKET_BITS {
+            buckets.free(m);
+            return None;
+        }
+        buckets.slice_mut().fill(initializer);
+        Some(buckets)
+    }
+}
+
 impl<AllocU32: Allocator<u32>> Allocable<u32, AllocU32> for H10Buckets<AllocU32> {
     fn new(m: &mut AllocU32, initializer: u32) -> H10Buckets<AllocU32> {
-        let mut ret = m.alloc_cell(1 << BUCKET_BITS);
-        for item in ret.slice_mut().iter_mut() {
-            *item = initializer;
-        }
-        H10Buckets::<AllocU32>(ret)
+        Self::try_new(m, initializer).expect("failed to allocate H10 buckets")
     }
     fn new_uninit(m: &mut AllocU32) -> H10Buckets<AllocU32> {
         H10Buckets::<AllocU32>(m.alloc_cell(1 << BUCKET_BITS))
@@ -145,35 +153,25 @@ pub fn InitializeH10<AllocU32: Allocator<u32>>(
     ringbuffer_break: Option<core::num::NonZeroUsize>,
     input_size: usize,
 ) -> H10<AllocU32, H10Buckets<AllocU32>, H10DefaultParams> {
-    initialize_h10::<AllocU32, H10Buckets<AllocU32>>(
-        m32,
-        one_shot,
-        params,
-        input_size,
-        ringbuffer_break,
-    )
+    try_initialize_h10(m32, one_shot, params, ringbuffer_break, input_size)
+        .expect("failed to allocate H10 hasher")
 }
-fn initialize_h10<
-    AllocU32: Allocator<u32>,
-    Buckets: SliceWrapperMut<u32> + SliceWrapper<u32> + Allocable<u32, AllocU32>,
->(
+
+pub(crate) fn try_initialize_h10<AllocU32: Allocator<u32>>(
     m32: &mut AllocU32,
     one_shot: bool,
     params: &BrotliEncoderParams,
-    input_size: usize,
     ringbuffer_break: Option<core::num::NonZeroUsize>,
-) -> H10<AllocU32, Buckets, H10DefaultParams>
-where
-    Buckets: PartialEq<Buckets>,
-{
+    input_size: usize,
+) -> Option<H10<AllocU32, H10Buckets<AllocU32>, H10DefaultParams>> {
     let mut num_nodes = 1 << params.lgwin;
     if one_shot && input_size < num_nodes {
         num_nodes = input_size;
     }
     let window_mask = (1 << params.lgwin) - 1;
     let invalid_pos = 0u32.wrapping_sub(window_mask);
-    let buckets = <Buckets as Allocable<u32, AllocU32>>::new(m32, invalid_pos);
-    H10::<AllocU32, Buckets, H10DefaultParams> {
+    let buckets = H10Buckets::try_new(m32, invalid_pos)?;
+    Some(H10 {
         common: Struct1 {
             params: params.hasher,
             is_prepared_: 1,
@@ -186,7 +184,7 @@ where
         buckets_: buckets,
         forest: allocate(m32, num_nodes * 2),
         ringbuffer_break,
-    }
+    })
 }
 
 impl<
@@ -201,7 +199,28 @@ where
         m32.free_cell(core::mem::take(&mut self.forest));
         self.buckets_.free(m32);
     }
+
+    pub(crate) fn try_clone_with_alloc(&self, m: &mut AllocU32) -> Option<Self> {
+        let mut buckets = Buckets::new_uninit(m);
+        if buckets.slice().len() != self.buckets_.slice().len() {
+            buckets.free(m);
+            return None;
+        }
+        buckets.slice_mut().clone_from_slice(self.buckets_.slice());
+        let mut ret = Self {
+            window_mask_: self.window_mask_,
+            common: self.common.clone(),
+            buckets_: buckets,
+            invalid_pos_: self.invalid_pos_,
+            forest: allocate::<u32, _>(m, self.forest.len()),
+            _params: core::marker::PhantomData::<Params>,
+            ringbuffer_break: self.ringbuffer_break,
+        };
+        ret.forest.slice_mut().clone_from_slice(self.forest.slice());
+        Some(ret)
+    }
 }
+
 impl<
         Alloc: Allocator<u16> + Allocator<u32>,
         Buckets: Allocable<u32, Alloc> + SliceWrapperMut<u32> + SliceWrapper<u32>,
@@ -211,20 +230,8 @@ where
     Buckets: PartialEq<Buckets>,
 {
     fn clone_with_alloc(&self, m: &mut Alloc) -> Self {
-        let mut ret = H10::<Alloc, Buckets, Params> {
-            window_mask_: self.window_mask_,
-            common: self.common.clone(),
-            buckets_: Buckets::new_uninit(m),
-            invalid_pos_: self.invalid_pos_,
-            forest: allocate::<u32, _>(m, self.forest.len()),
-            _params: core::marker::PhantomData::<Params>,
-            ringbuffer_break: self.ringbuffer_break,
-        };
-        ret.buckets_
-            .slice_mut()
-            .clone_from_slice(self.buckets_.slice());
-        ret.forest.slice_mut().clone_from_slice(self.forest.slice());
-        ret
+        self.try_clone_with_alloc(m)
+            .expect("failed to allocate H10 hasher clone")
     }
 }
 

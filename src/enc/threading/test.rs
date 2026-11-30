@@ -61,6 +61,90 @@ fn compress_part_rejects_missing_output_buffer() {
     assert_eq!(result.alloc.allocations, 1);
 }
 
+struct ShortHasherAllocator {
+    fail_at: usize,
+    u32_allocations: usize,
+    live_allocations: usize,
+}
+
+impl<T: Clone + Default + 'static> Allocator<T> for ShortHasherAllocator {
+    type AllocatedMemory = <StandardAlloc as Allocator<T>>::AllocatedMemory;
+
+    fn alloc_cell(&mut self, mut len: usize) -> Self::AllocatedMemory {
+        if len != 0 && core::any::TypeId::of::<T>() == core::any::TypeId::of::<u32>() {
+            self.u32_allocations += 1;
+            if self.u32_allocations == self.fail_at {
+                len -= 1;
+            }
+        }
+        if len != 0 {
+            self.live_allocations += 1;
+        }
+        StandardAlloc::default().alloc_cell(len)
+    }
+
+    fn free_cell(&mut self, memory: Self::AllocatedMemory) {
+        if !memory.slice().is_empty() {
+            self.live_allocations -= 1;
+        }
+        StandardAlloc::default().free_cell(memory);
+    }
+}
+
+impl BrotliAlloc for ShortHasherAllocator {}
+
+fn assert_h10_allocation_failure(
+    num_threads: usize,
+    favor_cpu_efficiency: bool,
+    failing_worker: usize,
+    fail_at: usize,
+) {
+    static INPUT: &[u8] = &[b'a'; 1024];
+    let mut input = Owned::new(TestSlice(INPUT));
+    let mut output = [0; 4096];
+    let mut params = BrotliEncoderParams::default();
+    params.lgwin = 10;
+    params.favor_cpu_efficiency = favor_cpu_efficiency;
+    let mut allocators: std::vec::Vec<_> = (0..num_threads)
+        .map(|worker| {
+            SendAlloc::new(
+                ShortHasherAllocator {
+                    fail_at: if worker == failing_worker { fail_at } else { 0 },
+                    u32_allocations: 0,
+                    live_allocations: 0,
+                },
+                UnionHasher::Uninit,
+            )
+        })
+        .collect();
+
+    let result = crate::enc::compress_multi_no_threadpool(
+        &params,
+        &mut input,
+        &mut output,
+        &mut allocators,
+    );
+    assert!(matches!(
+        result,
+        Err(BrotliEncoderThreadError::InsufficientOutputSpace)
+    ));
+    assert_eq!(input.view().slice(), INPUT);
+    for allocator in &mut allocators {
+        assert_eq!(allocator.unwrap_view_mut().0.live_allocations, 0);
+    }
+}
+
+#[test]
+fn compress_multi_rejects_short_h10_bucket_allocations() {
+    assert_h10_allocation_failure(2, false, 0, 1); // First worker, no dictionary.
+    assert_h10_allocation_failure(2, false, 1, 1); // Dictionary setup in the last worker.
+    assert_h10_allocation_failure(2, true, 1, 1); // Shared dictionary precomputation.
+    assert_h10_allocation_failure(3, true, 1, 1); // Clone for a spawned worker.
+    if cfg!(debug_assertions) {
+        assert_h10_allocation_failure(2, true, 1, 3); // Debug dictionary rebuild.
+    }
+}
+
 struct CountingJoinable {
     result: Option<Result<CompressionThreadResult<StandardAlloc>, BrotliEncoderThreadError>>,
     joined_count: &'static AtomicUsize,
