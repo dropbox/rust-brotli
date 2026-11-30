@@ -12,6 +12,8 @@ struct NonzeroAlloc;
 impl<T: Clone + Default> Allocator<T> for NonzeroAlloc {
     type AllocatedMemory = <StandardAlloc as Allocator<T>>::AllocatedMemory;
 
+    // Forward the raw allocator trait contract after checking the request.
+    #[allow(clippy::disallowed_methods)]
     fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory {
         assert_ne!(len, 0, "the allocator received an empty request");
         <StandardAlloc as Allocator<T>>::alloc_cell(&mut StandardAlloc::default(), len)
