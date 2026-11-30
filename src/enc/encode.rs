@@ -2054,7 +2054,7 @@ where
         num_commands,
     ) {
         dist_cache[..4].clone_from_slice(&saved_dist_cache[..4]);
-        store_uncompressed_meta_block(
+        if store_uncompressed_meta_block(
             alloc,
             is_last,
             data,
@@ -2067,7 +2067,11 @@ where
             storage,
             false,
             cb,
-        );
+        )
+        .is_none()
+        {
+            return false;
+        }
         if actual_is_last != is_last {
             WriteEmptyLastBlocksInternal(params, storage_ix, storage);
         }
@@ -2107,7 +2111,7 @@ where
             return false;
         }
     } else if params.quality < 4 {
-        store_meta_block_trivial(
+        if store_meta_block_trivial(
             alloc,
             data,
             wrapped_last_flush_pos as usize,
@@ -2122,7 +2126,11 @@ where
             storage_ix,
             storage,
             cb,
-        );
+        )
+        .is_none()
+        {
+            return false;
+        }
     } else {
         //let mut literal_context_mode: ContextType = ContextType::CONTEXT_UTF8;
 
@@ -2218,7 +2226,7 @@ where
         storage[saved_byte_location] = last_bytes as u8;
         storage[saved_byte_location + 1] = (last_bytes >> 8) as u8;
         *storage_ix = last_bytes_bits as usize;
-        store_uncompressed_meta_block(
+        if store_uncompressed_meta_block(
             alloc,
             is_last,
             data,
@@ -2231,7 +2239,11 @@ where
             storage,
             true,
             cb,
-        );
+        )
+        .is_none()
+        {
+            return false;
+        }
     }
     if actual_is_last != is_last {
         WriteEmptyLastBlocksInternal(params, storage_ix, storage);
@@ -2366,7 +2378,7 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
             {
                 let data =
                     &mut self.ringbuffer_.data_mo.slice_mut()[self.ringbuffer_.buffer_index..];
-                store_uncompressed_meta_block(
+                if store_uncompressed_meta_block(
                     &mut self.m8,
                     false,
                     data,
@@ -2379,7 +2391,12 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
                     self.storage_.slice_mut(),
                     false, /* suppress meta-block logging */
                     callback,
-                );
+                )
+                .is_none()
+                {
+                    self.allocation_failed = true;
+                    return false;
+                }
                 self.last_bytes_ = self.storage_.slice()[(storage_ix >> 3)] as u16
                     | ((self.storage_.slice()[1 + (storage_ix >> 3)] as u16) << 8);
                 self.last_bytes_bits_ = (storage_ix & 7u32 as usize) as u8;
