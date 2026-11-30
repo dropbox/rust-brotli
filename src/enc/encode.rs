@@ -30,7 +30,7 @@ use super::histogram::{
 };
 use super::interface;
 use super::metablock::{
-    try_build_meta_block, BrotliBuildMetaBlockGreedy, BrotliInitDistanceParams,
+    try_build_meta_block, try_build_meta_block_greedy, BrotliInitDistanceParams,
     BrotliOptimizeHistograms,
 };
 pub use super::parameters::BrotliEncoderParameter;
@@ -1979,7 +1979,6 @@ where
     }
     let wrapped_last_flush_pos: u32 = WrapPosition(last_flush_pos);
 
-    let literal_context_lut = BROTLI_CONTEXT_LUT(literal_context_mode);
     let mut block_params = params.clone();
     if bytes == 0usize {
         WriteEmptyLastBlocksInternal(params, storage_ix, storage);
@@ -2063,7 +2062,7 @@ where
         //let mut literal_context_mode: ContextType = ContextType::CONTEXT_UTF8;
 
         let mut mb = MetaBlockSplit::<Alloc>::new();
-        if params.quality < 10i32 {
+        let build_result = if params.quality < 10i32 {
             let mut num_literal_contexts: usize = 1;
             let mut literal_context_map: &[u32] = &[];
             if params.disable_literal_context_modeling == 0 {
@@ -2078,7 +2077,7 @@ where
                     &mut literal_context_map,
                 );
             }
-            BrotliBuildMetaBlockGreedy(
+            try_build_meta_block_greedy(
                 alloc,
                 data,
                 wrapped_last_flush_pos as usize,
@@ -2086,31 +2085,31 @@ where
                 prev_byte,
                 prev_byte2,
                 literal_context_mode,
-                literal_context_lut,
                 num_literal_contexts,
                 literal_context_map,
                 commands,
                 num_commands,
                 &mut mb,
-            );
-        } else if try_build_meta_block(
-            alloc,
-            data,
-            wrapped_last_flush_pos as usize,
-            mask,
-            &mut block_params,
-            prev_byte,
-            prev_byte2,
-            commands,
-            num_commands,
-            literal_context_mode,
-            lit_scratch_space,
-            cmd_scratch_space,
-            dst_scratch_space,
-            &mut mb,
-        )
-        .is_none()
-        {
+            )
+        } else {
+            try_build_meta_block(
+                alloc,
+                data,
+                wrapped_last_flush_pos as usize,
+                mask,
+                &mut block_params,
+                prev_byte,
+                prev_byte2,
+                commands,
+                num_commands,
+                literal_context_mode,
+                lit_scratch_space,
+                cmd_scratch_space,
+                dst_scratch_space,
+                &mut mb,
+            )
+        };
+        if build_result.is_none() {
             mb.destroy(alloc);
             return false;
         }
