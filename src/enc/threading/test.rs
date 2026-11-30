@@ -137,6 +137,34 @@ fn compress_part_rejects_short_encoder_storage() {
     }
 }
 
+#[test]
+fn compress_part_rejects_short_ring_and_command_buffers() {
+    use crate::enc::command::Command;
+
+    fn check<T: 'static>(worker: usize, fail_at: usize) {
+        let input = (TestSlice(&[b'a'; 1024]), BrotliEncoderParams::default());
+        let result = compress_part(
+            UnionHasher::Uninit,
+            worker,
+            2,
+            &input,
+            ShortAllocator::new::<T>(fail_at),
+        );
+        assert!(matches!(
+            result.compressed,
+            Err(BrotliEncoderThreadError::InsufficientOutputSpace)
+        ));
+        assert_eq!(result.alloc.matching_allocations, fail_at);
+        assert_eq!(result.alloc.live_allocations, 0);
+    }
+
+    check::<u8>(0, 2); // Ring buffer for the input.
+    check::<u8>(1, 2); // Ring buffer for the dictionary prefix.
+    check::<u8>(1, 3); // Ring buffer growth after copying the dictionary.
+    check::<Command>(0, 1);
+    check::<Command>(1, 1);
+}
+
 fn assert_h10_allocation_failure(
     num_threads: usize,
     favor_cpu_efficiency: bool,
@@ -265,6 +293,7 @@ fn compress_multi_rejects_short_block_id_remap_buffer() {
 #[test]
 fn compress_part_propagates_meta_block_allocation_failures() {
     use crate::enc::cluster::HistogramPair;
+    use crate::enc::entropy_encode::HuffmanTree;
     use crate::enc::histogram::{ContextType, HistogramCommand};
 
     fn check<T: 'static>(quality: i32, input: &'static [u8]) {
@@ -294,9 +323,44 @@ fn compress_part_propagates_meta_block_allocation_failures() {
     check::<HistogramCommand>(4, alice); // Greedy splitter histogram.
     check::<HistogramPair>(10, alice); // High-quality block clustering scratch.
     check::<ContextType>(11, alice); // High-quality histogram context modes.
+    check::<HuffmanTree>(11, alice); // Bitstream Huffman tree scratch.
+
     // The single run of bytes skips block clustering, so the first pair buffer
     // is allocated when clustering the histograms for the literal context map.
     check::<HistogramPair>(11, &[b'a'; 1024]);
+}
+
+#[test]
+fn compress_part_rejects_short_huffman_code_tables() {
+    static INPUT: &[u8] = include_bytes!("../../../testdata/alice29.txt");
+    let input = (TestSlice(INPUT), BrotliEncoderParams::default());
+    let compress = |fail_at| {
+        compress_part(
+            UnionHasher::Uninit,
+            1,
+            2,
+            &input,
+            ShortAllocator::new::<u16>(fail_at),
+        )
+    };
+
+    let mut baseline = compress(0);
+    let output = baseline.compressed.expect("baseline compression failed");
+    baseline.alloc.free_cell(output.data_backing);
+    assert_eq!(baseline.alloc.live_allocations, 0);
+
+    // The last three u16 allocations hold the literal, command, and distance codes.
+    let allocations = baseline.alloc.matching_allocations;
+    assert!(allocations >= 3);
+    for fail_at in allocations - 2..=allocations {
+        let result = compress(fail_at);
+        assert!(matches!(
+            result.compressed,
+            Err(BrotliEncoderThreadError::InsufficientOutputSpace)
+        ));
+        assert_eq!(result.alloc.matching_allocations, fail_at);
+        assert_eq!(result.alloc.live_allocations, 0);
+    }
 }
 
 #[test]
