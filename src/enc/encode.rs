@@ -1231,7 +1231,6 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
             }
         }
 
-        let max_dict_size: usize = (1usize << self.params.lgwin).wrapping_sub(16);
         self.hasher_ = opt_hasher;
         let mut dict_size: usize = size;
         if !self.ensure_initialized() {
@@ -1243,6 +1242,7 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
             return;
         }
         self.custom_dictionary = true;
+        let max_dict_size = (1usize << self.params.lgwin) - BROTLI_WINDOW_GAP;
         if size > max_dict_size {
             dict = &dict[size.wrapping_sub(max_dict_size)..];
             dict_size = max_dict_size;
