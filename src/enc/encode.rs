@@ -5,7 +5,7 @@ use core::cmp::{max, min};
 use super::super::alloc;
 use super::super::alloc::{SliceWrapper, SliceWrapperMut};
 use super::backward_references::{
-    AdvHashSpecialization, AdvHasher, AnyHasher, BasicHasher, BrotliCreateBackwardReferences,
+    try_create_backward_references, AdvHashSpecialization, AdvHasher, AnyHasher, BasicHasher,
     BrotliEncoderMode, BrotliEncoderParams, BrotliHasherParams, H2Sub, H3Sub, H4Sub, H54Sub, H5Sub,
     H6Sub, HQ5Sub, HQ7Sub, HowPrepared, StoreLookaheadThenStore, Struct1, UnionHasher, H9,
     H9_BLOCK_BITS, H9_BLOCK_SIZE, H9_BUCKET_BITS, H9_NUM_LAST_DISTANCES_TO_CHECK,
@@ -191,7 +191,7 @@ pub struct BrotliEncoderStateStruct<Alloc: BrotliAlloc> {
     pub recoder_state: RecoderState,
     custom_dictionary_size: Option<core::num::NonZeroUsize>,
     custom_dictionary: bool,
-    pub(crate) hasher_allocation_failed: bool,
+    allocation_failed: bool,
 }
 
 pub fn set_parameter(
@@ -463,7 +463,7 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
             recoder_state: RecoderState::new(),
             custom_dictionary: false,
             custom_dictionary_size: None,
-            hasher_allocation_failed: false,
+            allocation_failed: false,
         }
     }
 }
@@ -662,7 +662,7 @@ fn InitCommandPrefixCodes(
 
 impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
     fn ensure_initialized(&mut self) -> bool {
-        if self.hasher_allocation_failed {
+        if self.allocation_failed {
             return false;
         }
         if self.is_initialized_ {
@@ -1192,7 +1192,7 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
         opt_hasher: UnionHasher<Alloc>,
         is_multithreading_file_continue: bool,
     ) {
-        if self.hasher_allocation_failed {
+        if self.allocation_failed {
             let mut opt_hasher = opt_hasher;
             DestroyHasher(&mut self.m8, &mut opt_hasher);
             return;
@@ -1211,21 +1211,21 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
         }
 
         self.hasher_ = opt_hasher;
-        let mut dict_size: usize = size;
         if !self.ensure_initialized() {
             return;
         }
-        if dict_size == 0 || self.params.quality == 0 || self.params.quality == 1 || size <= 1 {
+        if self.params.quality <= 1 || size <= 1 {
             self.params.catable = true; // don't risk a too-short dictionary
             self.params.appendable = true; // don't risk a too-short dictionary
             return;
         }
         self.custom_dictionary = true;
         let max_dict_size = (1usize << self.params.lgwin) - BROTLI_WINDOW_GAP;
+        let dict_size = min(size, max_dict_size);
         if size > max_dict_size {
-            dict = &dict[size.wrapping_sub(max_dict_size)..];
-            dict_size = max_dict_size;
-            // The precomputed hasher indexes the full prefix. Rebuild it over the retained suffix.
+            dict = &dict[size - max_dict_size..];
+            // A shared hasher indexes the full prefix. Rebuild it in the
+            // coordinate system of the retained suffix.
             DestroyHasher(&mut self.m8, &mut self.hasher_);
         }
         let has_optional_hasher = !matches!(self.hasher_, UnionHasher::Uninit);
@@ -1256,7 +1256,7 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
                 debug_assert!(orig_hasher == self.hasher_);
             }
             DestroyHasher(m16, &mut orig_hasher);
-            self.hasher_allocation_failed = !prepared;
+            self.allocation_failed = !prepared;
         }
     }
 }
@@ -1516,6 +1516,10 @@ pub(crate) fn encoder_compress<
             BrotliEncoderDestroyInstance(s);
         }
         let _ = core::mem::replace(m8, s_orig.m8);
+        if s_orig.allocation_failed {
+            *encoded_size = 0;
+            return false;
+        }
         if !result || max_out_size != 0 && (*encoded_size > max_out_size) {
             is_fallback = true;
         } else {
@@ -2422,7 +2426,7 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
             bytes as usize,
             is_last,
         ) {
-            self.hasher_allocation_failed = true;
+            self.allocation_failed = true;
             return false;
         }
         let literal_context_mode = ChooseContextMode(
@@ -2435,7 +2439,7 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
         if self.num_commands_ != 0 && self.last_insert_len_ == 0 {
             self.extend_last_command(&mut bytes, &mut wrapped_last_processed_pos);
         }
-        BrotliCreateBackwardReferences(
+        if try_create_backward_references(
             &mut self.m8,
             dictionary,
             bytes as usize,
@@ -2450,7 +2454,12 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
             &mut self.commands_.slice_mut()[self.num_commands_..],
             &mut self.num_commands_,
             &mut self.num_literals_,
-        );
+        )
+        .is_none()
+        {
+            self.allocation_failed = true;
+            return false;
+        }
         {
             let max_length: usize = MaxMetablockSize(&mut self.params);
             let max_literals: usize = max_length.wrapping_div(8);
@@ -2992,6 +3001,11 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
         }
         self.check_flush_complete();
         true
+    }
+
+    /// Returns whether this encoder stopped because an allocation was too small.
+    pub fn allocation_failed(&self) -> bool {
+        self.allocation_failed
     }
 
     pub fn is_finished(&self) -> bool {

@@ -2574,52 +2574,78 @@ pub fn BrotliCreateBackwardReferences<
     num_commands: &mut usize,
     num_literals: &mut usize,
 ) {
+    if try_create_backward_references(
+        alloc,
+        dictionary,
+        num_bytes,
+        position,
+        ringbuffer,
+        ringbuffer_mask,
+        ringbuffer_break,
+        params,
+        hasher_union,
+        dist_cache,
+        last_insert_len,
+        commands,
+        num_commands,
+        num_literals,
+    )
+    .is_none()
+    {
+        *last_insert_len = last_insert_len.wrapping_add(num_bytes);
+    }
+}
+
+pub(crate) fn try_create_backward_references<
+    Alloc: alloc::Allocator<u16>
+        + alloc::Allocator<u32>
+        + alloc::Allocator<u64>
+        + alloc::Allocator<floatX>
+        + alloc::Allocator<ZopfliNode>,
+>(
+    alloc: &mut Alloc,
+    dictionary: &BrotliDictionary,
+    num_bytes: usize,
+    position: usize,
+    ringbuffer: &[u8],
+    ringbuffer_mask: usize,
+    ringbuffer_break: Option<core::num::NonZeroUsize>,
+    params: &BrotliEncoderParams,
+    hasher_union: &mut UnionHasher<Alloc>,
+    dist_cache: &mut [i32],
+    last_insert_len: &mut usize,
+    commands: &mut [Command],
+    num_commands: &mut usize,
+    num_literals: &mut usize,
+) -> Option<()> {
     match (hasher_union) {
         &mut UnionHasher::Uninit => panic!("working with uninitialized hash map"),
         &mut UnionHasher::H10(ref mut hasher) => {
-            if params.quality >= 11 {
-                super::backward_references_hq::BrotliCreateHqZopfliBackwardReferences(
-                    alloc,
-                    if params.use_dictionary {
-                        Some(dictionary)
-                    } else {
-                        None
-                    },
-                    num_bytes,
-                    position,
-                    ringbuffer,
-                    ringbuffer_mask,
-                    ringbuffer_break,
-                    params,
-                    hasher,
-                    dist_cache,
-                    last_insert_len,
-                    commands,
-                    num_commands,
-                    num_literals,
-                )
+            let create_references = if params.quality >= 11 {
+                hq::try_create_hq_zopfli_backward_references
             } else {
-                super::backward_references_hq::BrotliCreateZopfliBackwardReferences(
-                    alloc,
-                    if params.use_dictionary {
-                        Some(dictionary)
-                    } else {
-                        None
-                    },
-                    num_bytes,
-                    position,
-                    ringbuffer,
-                    ringbuffer_mask,
-                    ringbuffer_break,
-                    params,
-                    hasher,
-                    dist_cache,
-                    last_insert_len,
-                    commands,
-                    num_commands,
-                    num_literals,
-                )
-            }
+                hq::try_create_zopfli_backward_references
+            };
+            return create_references(
+                alloc,
+                if params.use_dictionary {
+                    Some(dictionary)
+                } else {
+                    None
+                },
+                num_bytes,
+                position,
+                ringbuffer,
+                ringbuffer_mask,
+                ringbuffer_break,
+                params,
+                hasher,
+                dist_cache,
+                last_insert_len,
+                commands,
+                num_commands,
+                num_literals,
+            );
         }
         &mut UnionHasher::H2(ref mut hasher) => CreateBackwardReferences(
             if params.use_dictionary {
@@ -2802,4 +2828,5 @@ pub fn BrotliCreateBackwardReferences<
             num_literals,
         ),
     }
+    Some(())
 }
