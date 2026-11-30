@@ -1231,11 +1231,6 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
             }
         }
 
-        let has_optional_hasher = if let UnionHasher::Uninit = opt_hasher {
-            false
-        } else {
-            true
-        };
         let max_dict_size: usize = (1usize << self.params.lgwin).wrapping_sub(16);
         self.hasher_ = opt_hasher;
         let mut dict_size: usize = size;
@@ -1251,7 +1246,10 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
         if size > max_dict_size {
             dict = &dict[size.wrapping_sub(max_dict_size)..];
             dict_size = max_dict_size;
+            // The precomputed hasher indexes the full prefix. Rebuild it over the retained suffix.
+            DestroyHasher(&mut self.m8, &mut self.hasher_);
         }
+        let has_optional_hasher = !matches!(self.hasher_, UnionHasher::Uninit);
         self.custom_dictionary_size = core::num::NonZeroUsize::new(dict_size);
         self.copy_input_to_ring_buffer(dict_size, dict);
         self.last_flush_pos_ = dict_size as u64;

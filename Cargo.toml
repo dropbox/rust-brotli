@@ -32,6 +32,10 @@ doc = false
 name = "catbrotli"
 
 [[test]]
+name = "truncated_worker_dictionary"
+required-features = ["std"]
+
+[[test]]
 name = "dictionary_boundary_fuzz"
 required-features = ["std"]
 
