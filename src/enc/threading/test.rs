@@ -165,29 +165,26 @@ fn compress_part_rejects_short_ring_and_command_buffers() {
     check::<Command>(1, 1);
 }
 
-fn assert_h10_allocation_failure(
+fn assert_hasher_allocation_failure<T: 'static>(
+    params: &BrotliEncoderParams,
     num_threads: usize,
-    favor_cpu_efficiency: bool,
     failing_worker: usize,
     fail_at: usize,
 ) {
     static INPUT: &[u8] = &[b'a'; 1024];
     let mut input = Owned::new(TestSlice(INPUT));
     let mut output = [0; 4096];
-    let mut params = BrotliEncoderParams::default();
-    params.lgwin = 10;
-    params.favor_cpu_efficiency = favor_cpu_efficiency;
     let mut allocators: std::vec::Vec<_> = (0..num_threads)
         .map(|worker| {
             SendAlloc::new(
-                ShortAllocator::new::<u32>(if worker == failing_worker { fail_at } else { 0 }),
+                ShortAllocator::new::<T>(if worker == failing_worker { fail_at } else { 0 }),
                 UnionHasher::Uninit,
             )
         })
         .collect();
 
     let result =
-        crate::enc::compress_multi_no_threadpool(&params, &mut input, &mut output, &mut allocators);
+        crate::enc::compress_multi_no_threadpool(params, &mut input, &mut output, &mut allocators);
     assert!(matches!(
         result,
         Err(BrotliEncoderThreadError::InsufficientOutputSpace)
@@ -196,6 +193,43 @@ fn assert_h10_allocation_failure(
     for allocator in &mut allocators {
         assert_eq!(allocator.unwrap_view_mut().0.live_allocations, 0);
     }
+}
+
+fn assert_h10_allocation_failure(
+    num_threads: usize,
+    favor_cpu_efficiency: bool,
+    failing_worker: usize,
+    fail_at: usize,
+) {
+    let params = BrotliEncoderParams {
+        lgwin: 10,
+        favor_cpu_efficiency,
+        ..Default::default()
+    };
+    assert_hasher_allocation_failure::<u32>(&params, num_threads, failing_worker, fail_at);
+}
+
+#[test]
+fn compress_multi_rejects_short_h9_allocations() {
+    fn check<T: 'static>() {
+        let mut params = BrotliEncoderParams {
+            quality: 10,
+            q9_5: true,
+            lgwin: 10,
+            ..Default::default()
+        };
+        assert_hasher_allocation_failure::<T>(&params, 2, 1, 1); // Dictionary setup in the last worker.
+        assert_hasher_allocation_failure::<T>(&params, 2, 0, 1); // First worker, no dictionary.
+        params.favor_cpu_efficiency = true;
+        assert_hasher_allocation_failure::<T>(&params, 2, 1, 1); // Shared dictionary precomputation.
+        assert_hasher_allocation_failure::<T>(&params, 3, 1, 1); // Clone for a spawned worker.
+        if cfg!(debug_assertions) {
+            assert_hasher_allocation_failure::<T>(&params, 2, 1, 2); // Debug dictionary rebuild.
+        }
+    }
+
+    check::<u16>(); // Bucket counters.
+    check::<u32>(); // Bucket positions.
 }
 
 #[test]
@@ -369,24 +403,31 @@ fn one_shot_compression_propagates_allocation_failure() {
     use crate::enc::encode::encoder_compress;
     use crate::enc::hash_to_binary_tree::ZopfliNode;
 
-    let input = [b'a'; 1024];
-    let mut output = [0; 4096];
-    let mut output_len = output.len();
-    let mut alloc = ShortAllocator::new::<ZopfliNode>(1);
-    assert!(!encoder_compress(
-        ShortAllocator::new::<ZopfliNode>(0),
-        &mut alloc,
-        11,
-        10,
-        BrotliEncoderMode::BROTLI_MODE_GENERIC,
-        input.len(),
-        &input,
-        &mut output_len,
-        &mut output,
-        &mut |_, _, _, _| (),
-    ));
-    assert_eq!(output_len, 0);
-    assert_eq!(alloc.live_allocations, 0);
+    fn check<T: 'static>(quality: i32) {
+        let input = [b'a'; 1024];
+        let mut output = [0; 4096];
+        let mut output_len = output.len();
+        let mut alloc = ShortAllocator::new::<T>(1);
+        assert!(!encoder_compress(
+            ShortAllocator::new::<T>(0),
+            &mut alloc,
+            quality,
+            10,
+            BrotliEncoderMode::BROTLI_MODE_GENERIC,
+            input.len(),
+            &input,
+            &mut output_len,
+            &mut output,
+            &mut |_, _, _, _| (),
+        ));
+        assert_eq!(output_len, 0);
+        assert_eq!(alloc.matching_allocations, 1);
+        assert_eq!(alloc.live_allocations, 0);
+    }
+
+    check::<ZopfliNode>(11);
+    check::<u16>(10);
+    check::<u32>(10);
 }
 
 #[test]

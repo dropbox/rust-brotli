@@ -501,6 +501,11 @@ where
                 if thread_index + 1 != num_threads {
                     let (alloc, out_hasher) = alloc_per_thread[thread_index].unwrap_view_mut();
                     *out_hasher = match &hasher {
+                        UnionHasher::H9(hasher) => UnionHasher::H9(
+                            hasher
+                                .try_clone_with_alloc(alloc)
+                                .ok_or(BrotliEncoderThreadError::InsufficientOutputSpace)?,
+                        ),
                         UnionHasher::H10(tree) => UnionHasher::H10(
                             tree.try_clone_with_alloc(alloc)
                                 .ok_or(BrotliEncoderThreadError::InsufficientOutputSpace)?,

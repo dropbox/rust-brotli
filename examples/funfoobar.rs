@@ -19,7 +19,9 @@ use brotli::enc::{
 use brotli::{Allocator, SliceWrapper};
 
 const WORKERS: usize = 2;
-const USAGE: &str = "funfoobar [--count-only] <file> <even-countdown> <odd-countdown>\n\
+const QUALITY_ERROR: &str = "quality must be an integer from 0 to 11 or 9.5";
+const USAGE: &str = "funfoobar [--count-only] [-q LEVEL | --quality LEVEL] <file> <even-countdown> <odd-countdown>\n\
+    LEVEL is an integer from 0 to 11 or 9.5. The default is 11. Example: -q9.5.\n\
     Prints the winner to stderr and fails its allocation. A zero countdown is disabled.\n\
     Use --count-only to keep the allocation and write compressed data to stdout.";
 
@@ -107,6 +109,26 @@ fn run() -> Result<(), Box<dyn Error>> {
         [flag, rest @ ..] if flag == "--count-only" => (false, rest),
         args => (true, args),
     };
+    let (quality, args) = match args {
+        [flag, value, rest @ ..] if flag == "-q" || flag == "--quality" => {
+            (Some(value.to_str().ok_or(QUALITY_ERROR)?), rest)
+        }
+        [flag, rest @ ..] => {
+            let quality = flag.to_str().and_then(|flag| {
+                flag.strip_prefix("--quality=")
+                    .or_else(|| flag.strip_prefix("-q"))
+            });
+            match quality {
+                Some(value) => (Some(value), rest),
+                None => (None, args),
+            }
+        }
+        [] => (None, args),
+    };
+    let args = match args {
+        [separator, rest @ ..] if separator == "--" => rest,
+        args => args,
+    };
     let (file, even, odd) = match args {
         [help] if help == "--help" || help == "-h" => {
             println!("{USAGE}");
@@ -115,6 +137,22 @@ fn run() -> Result<(), Box<dyn Error>> {
         [file, even, odd] => (file, countdown(even)?, countdown(odd)?),
         _ => return Err(USAGE.into()),
     };
+
+    let mut params = BrotliEncoderParams::default();
+    match quality {
+        Some("9.5") => {
+            params.quality = 10;
+            params.q9_5 = true;
+        }
+        Some(level) => {
+            params.quality = level
+                .parse::<i32>()
+                .ok()
+                .filter(|level| (0..=11).contains(level))
+                .ok_or(QUALITY_ERROR)?;
+        }
+        None => {}
+    }
 
     let input = fs::read(file)?;
     let mut output = vec![0; BrotliEncoderMaxCompressedSizeMulti(input.len(), WORKERS)];
@@ -139,7 +177,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     // arrives in ThreadExecError after the compressor joins the workers.
     let result = catch_unwind(AssertUnwindSafe(|| {
         compress_multi_no_threadpool(
-            &BrotliEncoderParams::default(),
+            &params,
             &mut input,
             &mut output,
             &mut [allocator(0), allocator(1)],
