@@ -24,7 +24,7 @@ use super::constants::{
     BROTLI_CONTEXT, BROTLI_CONTEXT_LUT, BROTLI_MAX_NDIRECT, BROTLI_MAX_NPOSTFIX,
     BROTLI_NUM_HISTOGRAM_DISTANCE_SYMBOLS, BROTLI_WINDOW_GAP,
 };
-use super::hash_to_binary_tree::InitializeH10;
+use super::hash_to_binary_tree::try_initialize_h10;
 use super::histogram::{
     ContextType, CostAccessors, HistogramCommand, HistogramDistance, HistogramLiteral,
 };
@@ -191,6 +191,7 @@ pub struct BrotliEncoderStateStruct<Alloc: BrotliAlloc> {
     pub recoder_state: RecoderState,
     custom_dictionary_size: Option<core::num::NonZeroUsize>,
     custom_dictionary: bool,
+    pub(crate) hasher_allocation_failed: bool,
 }
 
 pub fn set_parameter(
@@ -462,6 +463,7 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
             recoder_state: RecoderState::new(),
             custom_dictionary: false,
             custom_dictionary_size: None,
+            hasher_allocation_failed: false,
         }
     }
 }
@@ -660,6 +662,9 @@ fn InitCommandPrefixCodes(
 
 impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
     fn ensure_initialized(&mut self) -> bool {
+        if self.hasher_allocation_failed {
+            return false;
+        }
         if self.is_initialized_ {
             return true;
         }
@@ -1075,53 +1080,18 @@ fn BrotliMakeHasher<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>>(
     ringbuffer_break: Option<core::num::NonZeroUsize>,
     one_shot: bool,
     input_size: usize,
-) -> UnionHasher<Alloc> {
-    let hasher_type: i32 = params.hasher.type_;
-    if hasher_type == 2i32 {
-        return UnionHasher::H2(InitializeH2(m, params));
+) -> Option<UnionHasher<Alloc>> {
+    match params.hasher.type_ {
+        2 => Some(UnionHasher::H2(InitializeH2(m, params))),
+        3 => Some(UnionHasher::H3(InitializeH3(m, params))),
+        4 => Some(UnionHasher::H4(InitializeH4(m, params))),
+        5 => Some(InitializeH5(m, params)),
+        9 => Some(UnionHasher::H9(InitializeH9(m, params))),
+        10 => try_initialize_h10(m, one_shot, params, ringbuffer_break, input_size)
+            .map(UnionHasher::H10),
+        54 => Some(UnionHasher::H54(InitializeH54(m, params))),
+        _ => Some(InitializeH6(m, params)),
     }
-    if hasher_type == 3i32 {
-        return UnionHasher::H3(InitializeH3(m, params));
-    }
-    if hasher_type == 4i32 {
-        return UnionHasher::H4(InitializeH4(m, params));
-    }
-    if hasher_type == 5i32 {
-        return InitializeH5(m, params);
-    }
-    if hasher_type == 6i32 {
-        return InitializeH6(m, params);
-    }
-    if hasher_type == 9i32 {
-        return UnionHasher::H9(InitializeH9(m, params));
-    }
-    /*
-        if hasher_type == 40i32 {
-          return InitializeH40(params);
-        }
-        if hasher_type == 41i32 {
-          return InitializeH41(params);
-        }
-        if hasher_type == 42i32 {
-          return InitializeH42(params);
-        }
-    */
-    if hasher_type == 54i32 {
-        return UnionHasher::H54(InitializeH54(m, params));
-    }
-    if hasher_type == 10i32 {
-        return UnionHasher::H10(InitializeH10(
-            m,
-            one_shot,
-            params,
-            ringbuffer_break,
-            input_size,
-        ));
-    }
-    // since we don't support all of these, fall back to something sane
-    InitializeH6(m, params)
-
-    //  return UnionHasher::Uninit;
 }
 fn HasherReset<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>>(t: &mut UnionHasher<Alloc>) {
     match t {
@@ -1139,18 +1109,18 @@ pub(crate) fn hasher_setup<Alloc: Allocator<u16> + Allocator<u32>>(
     position: usize,
     input_size: usize,
     is_last: bool,
-) {
+) -> bool {
     let one_shot = position == 0 && is_last;
     let is_uninit = match (handle) {
         &mut UnionHasher::Uninit => true,
         _ => false,
     };
     if is_uninit {
-        //let alloc_size: usize;
         ChooseHasher(&mut (*params));
-        //alloc_size = HasherSize(params, one_shot, input_size);
-        //xself = BrotliAllocate(m, alloc_size.wrapping_mul(::core::mem::size_of::<u8>()))
-        *handle = BrotliMakeHasher(m16, params, ringbuffer_break, one_shot, input_size);
+        match BrotliMakeHasher(m16, params, ringbuffer_break, one_shot, input_size) {
+            Some(hasher) => *handle = hasher,
+            None => return false,
+        }
         handle.GetHasherCommon().params = params.hasher;
         HasherReset(handle); // this sets everything to zero, unlike in C
         handle.GetHasherCommon().is_prepared_ = 1;
@@ -1166,6 +1136,7 @@ pub(crate) fn hasher_setup<Alloc: Allocator<u16> + Allocator<u32>>(
             }
         }
     }
+    true
 }
 
 fn HasherPrependCustomDictionary<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>>(
@@ -1175,8 +1146,8 @@ fn HasherPrependCustomDictionary<Alloc: alloc::Allocator<u16> + alloc::Allocator
     ringbuffer_break: Option<core::num::NonZeroUsize>,
     size: usize,
     dict: &[u8],
-) {
-    hasher_setup(
+) -> bool {
+    if !hasher_setup(
         m,
         handle,
         params,
@@ -1185,7 +1156,9 @@ fn HasherPrependCustomDictionary<Alloc: alloc::Allocator<u16> + alloc::Allocator
         0usize,
         size,
         false,
-    );
+    ) {
+        return false;
+    }
     match handle {
         &mut UnionHasher::H2(ref mut hasher) => StoreLookaheadThenStore(hasher, size, dict),
         &mut UnionHasher::H3(ref mut hasher) => StoreLookaheadThenStore(hasher, size, dict),
@@ -1199,6 +1172,7 @@ fn HasherPrependCustomDictionary<Alloc: alloc::Allocator<u16> + alloc::Allocator
         &mut UnionHasher::H10(ref mut hasher) => StoreLookaheadThenStore(hasher, size, dict),
         &mut UnionHasher::Uninit => panic!("Uninitialized"),
     }
+    true
 }
 
 impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
@@ -1218,6 +1192,11 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
         opt_hasher: UnionHasher<Alloc>,
         is_multithreading_file_continue: bool,
     ) {
+        if self.hasher_allocation_failed {
+            let mut opt_hasher = opt_hasher;
+            DestroyHasher(&mut self.m8, &mut opt_hasher);
+            return;
+        }
         self.params.use_dictionary = false;
 
         self.prev_byte_ = 0;
@@ -1265,7 +1244,7 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
             if has_optional_hasher {
                 orig_hasher = core::mem::replace(&mut self.hasher_, UnionHasher::Uninit);
             }
-            HasherPrependCustomDictionary(
+            let prepared = HasherPrependCustomDictionary(
                 m16,
                 &mut self.hasher_,
                 &mut self.params,
@@ -1273,10 +1252,11 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
                 dict_size,
                 dict,
             );
-            if has_optional_hasher {
+            if prepared && has_optional_hasher {
                 debug_assert!(orig_hasher == self.hasher_);
-                DestroyHasher(m16, &mut orig_hasher);
             }
+            DestroyHasher(m16, &mut orig_hasher);
+            self.hasher_allocation_failed = !prepared;
         }
     }
 }
@@ -1319,8 +1299,8 @@ fn InitOrStitchToPreviousBlock<Alloc: alloc::Allocator<u16> + alloc::Allocator<u
     position: usize,
     input_size: usize,
     is_last: bool,
-) {
-    hasher_setup(
+) -> bool {
+    if !hasher_setup(
         m,
         handle,
         params,
@@ -1329,8 +1309,11 @@ fn InitOrStitchToPreviousBlock<Alloc: alloc::Allocator<u16> + alloc::Allocator<u
         position,
         input_size,
         is_last,
-    );
+    ) {
+        return false;
+    }
     handle.StitchToPreviousBlock(input_size, position, data, mask);
+    true
 }
 
 fn should_compress(
@@ -1492,7 +1475,7 @@ pub(crate) fn encoder_compress<
             params.q9_5 = true;
             params.quality = 10;
             ChooseHasher(&mut params);
-            s_orig.hasher_ = BrotliMakeHasher(m8, &params, None /*no custom dict */, false, 0);
+            s_orig.hasher_ = UnionHasher::H9(InitializeH9(m8, &params));
         }
         let mut result: bool;
         {
@@ -2428,7 +2411,7 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
                 self.commands_ = new_commands;
             }
         }
-        InitOrStitchToPreviousBlock(
+        if !InitOrStitchToPreviousBlock(
             &mut self.m8,
             &mut self.hasher_,
             &mut self.ringbuffer_.data_mo.slice_mut()[self.ringbuffer_.buffer_index..],
@@ -2438,7 +2421,10 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
             wrapped_last_processed_pos as usize,
             bytes as usize,
             is_last,
-        );
+        ) {
+            self.hasher_allocation_failed = true;
+            return false;
+        }
         let literal_context_mode = ChooseContextMode(
             &self.params,
             self.ringbuffer_.data_mo.slice(),

@@ -33,6 +33,7 @@ pub trait Joinable<T: Send + 'static, U: Send + 'static>: Sized {
 }
 #[derive(Debug)]
 pub enum BrotliEncoderThreadError {
+    /// The output buffer was too small, or a worker could not allocate a buffer it needed.
     InsufficientOutputSpace,
     ConcatenationDidNotProcessFullFile,
     ConcatenationError(BroCatliResult),
@@ -394,6 +395,9 @@ where
         if result {
             compression_result = Ok(out_offset);
             break;
+        } else if state.hasher_allocation_failed {
+            compression_result = Err(BrotliEncoderThreadError::InsufficientOutputSpace);
+            break;
         } else if available_out == 0 {
             compression_result = Err(BrotliEncoderThreadError::InsufficientOutputSpace); // mark no space??
             break;
@@ -465,55 +469,58 @@ where
         let mut local_params = params.clone();
         SanitizeParams(&mut local_params);
         let mut hasher = UnionHasher::Uninit;
-        hasher_setup(
-            alloc_per_thread[num_threads - 1].0.unwrap_input().0,
-            &mut hasher,
-            &mut local_params,
-            None, // No unwrappable custom dict used here.
-            &[],
-            0,
-            0,
-            false,
-        );
-        let mut setup_error = false;
-        for thread_index in 1..num_threads {
-            let res = spawner_and_input.view(|input_and_params: &(SliceW, BrotliEncoderParams)| {
-                let range = get_range(thread_index - 1, num_threads, input_and_params.0.len());
-                let overlap = hasher.StoreLookahead().wrapping_sub(1);
-                if range.end - range.start > overlap {
-                    hasher.BulkStoreRange(
-                        input_and_params.0.slice(),
-                        usize::MAX,
-                        if range.start > overlap {
-                            range.start - overlap
-                        } else {
-                            0
-                        },
-                        range.end - overlap,
+        let setup = (|| {
+            if !hasher_setup(
+                alloc_per_thread[num_threads - 1].0.unwrap_input().0,
+                &mut hasher,
+                &mut local_params,
+                None, // No unwrappable custom dict used here.
+                &[],
+                0,
+                0,
+                false,
+            ) {
+                return Err(BrotliEncoderThreadError::InsufficientOutputSpace);
+            }
+            for thread_index in 1..num_threads {
+                spawner_and_input
+                    .view(|input_and_params: &(SliceW, BrotliEncoderParams)| {
+                        let range =
+                            get_range(thread_index - 1, num_threads, input_and_params.0.len());
+                        let overlap = hasher.StoreLookahead().wrapping_sub(1);
+                        if range.end - range.start > overlap {
+                            hasher.BulkStoreRange(
+                                input_and_params.0.slice(),
+                                usize::MAX,
+                                range.start.saturating_sub(overlap),
+                                range.end - overlap,
+                            );
+                        }
+                    })
+                    .map_err(|()| BrotliEncoderThreadError::OtherThreadPanic)?;
+                if thread_index + 1 != num_threads {
+                    let (alloc, out_hasher) = alloc_per_thread[thread_index].unwrap_view_mut();
+                    *out_hasher = match &hasher {
+                        UnionHasher::H10(tree) => UnionHasher::H10(
+                            tree.try_clone_with_alloc(alloc)
+                                .ok_or(BrotliEncoderThreadError::InsufficientOutputSpace)?,
+                        ),
+                        _ => hasher.clone_with_alloc(alloc),
+                    };
+                    thread_spawner.spawn(
+                        &mut spawner_and_input,
+                        &mut alloc_per_thread[thread_index],
+                        thread_index,
+                        num_threads,
+                        compress_part,
                     );
                 }
-            });
-            if let Err(_e) = res {
-                setup_error = true;
-                break;
             }
-            if thread_index + 1 != num_threads {
-                {
-                    let (alloc, out_hasher) = alloc_per_thread[thread_index].unwrap_view_mut();
-                    *out_hasher = hasher.clone_with_alloc(alloc);
-                }
-                thread_spawner.spawn(
-                    &mut spawner_and_input,
-                    &mut alloc_per_thread[thread_index],
-                    thread_index,
-                    num_threads,
-                    compress_part,
-                );
-            }
-        }
-        if setup_error {
+            Ok(())
+        })();
+        if let Err(error) = setup {
             hasher.free(alloc_per_thread[num_threads - 1].0.unwrap_input().0);
-            let mut setup_result = Err(BrotliEncoderThreadError::OtherThreadPanic);
+            let mut setup_result = Err(error);
             for thread in alloc_per_thread.iter_mut() {
                 match mem::replace(
                     &mut thread.0,
