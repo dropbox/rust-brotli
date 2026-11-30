@@ -37,6 +37,10 @@ name = "catbrotli"
 name = "funfoobar"
 required-features = ["std"]
 
+[[example]]
+name = "alloc_sweep"
+required-features = ["std", "ffi-api"]
+
 [[test]]
 name = "truncated_worker_dictionary"
 required-features = ["std"]

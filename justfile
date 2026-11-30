@@ -48,6 +48,10 @@ lint-allocations:
     cargo clippy --all-targets --features ffi-api,seccomp,validation -- -A clippy::all -D clippy::disallowed_methods
     cargo clippy --no-default-features --lib --features ffi-api -- -A clippy::all -D clippy::disallowed_methods
 
+# Fail each encoder allocation in turn (modes: sweep, coverage, sites, equiv)
+alloc-sweep *ARGS:
+    CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_LTO=false cargo run --release --features ffi-api --example alloc_sweep -- {{ ARGS }}
+
 # Build and open code documentation
 docs:
     cargo doc --no-deps --open
