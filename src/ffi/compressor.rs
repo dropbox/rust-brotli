@@ -327,7 +327,7 @@ pub unsafe extern "C" fn BrotliEncoderCompressStream(
             } else {
                 (&mut [], false)
             };
-            let mut to = Some(0);
+            let mut to = Some(if total_out.is_null() { 0 } else { *total_out });
             result = (*state_ptr).compressor.compress_stream(
                 translated_op,
                 &mut *available_in,
@@ -524,5 +524,47 @@ mod test {
             ALLOC_CALLS.load(core::sync::atomic::Ordering::SeqCst),
             calls_before
         );
+    }
+
+    // A FINISH call after the stream is finished writes no output, and C
+    // leaves *total_out as the caller set it.
+    #[test]
+    fn test_compress_stream_leaves_total_out_when_nothing_is_written() {
+        let state = unsafe { BrotliEncoderCreateInstance(None, None, core::ptr::null_mut()) };
+        let input = b"hello hello hello";
+        let mut output = [0u8; 64];
+        let (mut available_in, mut next_in) = (input.len(), input.as_ptr());
+        let (mut available_out, mut next_out) = (output.len(), output.as_mut_ptr());
+        let mut total_out = 0usize;
+        unsafe {
+            assert_eq!(
+                BrotliEncoderCompressStream(
+                    state,
+                    BrotliEncoderOperation::BROTLI_OPERATION_FINISH,
+                    &mut available_in,
+                    &mut next_in,
+                    &mut available_out,
+                    &mut next_out,
+                    &mut total_out,
+                ),
+                1
+            );
+            assert_eq!(BrotliEncoderIsFinished(state), 1);
+            let written = total_out;
+            assert_eq!(
+                BrotliEncoderCompressStream(
+                    state,
+                    BrotliEncoderOperation::BROTLI_OPERATION_FINISH,
+                    &mut available_in,
+                    &mut next_in,
+                    &mut available_out,
+                    &mut next_out,
+                    &mut total_out,
+                ),
+                1
+            );
+            assert_eq!(total_out, written);
+            BrotliEncoderDestroyInstance(state);
+        }
     }
 }
