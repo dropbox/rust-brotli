@@ -39,6 +39,10 @@ required-features = ["std"]
 name = "dictionary_boundary_fuzz"
 required-features = ["std"]
 
+[[test]]
+name = "precomputed_h10_dictionary"
+required-features = ["std"]
+
 [profile.release]
 lto = true
 incremental = false
