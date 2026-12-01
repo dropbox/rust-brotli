@@ -79,6 +79,9 @@ incremental = false
 # alloc-no-stdlib 3.x live behind its "unsafe" feature. Enable it for tests
 # only; the library itself uses no calloc path.
 "alloc-no-stdlib" = { version = ">=3.0.0, <4.0.0", features = ["unsafe"] }
+# Lets examples/alloc_sweep.rs use std::backtrace (Rust 1.65+) and still build
+# on the MSRV. It has no dependencies and supports Rust 1.31+.
+rustversion = "1.0"
 
 [features]
 default = ["std"]
