@@ -23,10 +23,10 @@ def main():
         description="Find each worker's allocation count, then race both down to zero."
     )
     parser.add_argument("file", type=Path, help="file to compress on each trial")
-    name = "funfoobar.exe" if os.name == "nt" else "funfoobar"
+    name = "oom_check_sweep.exe" if os.name == "nt" else "oom_check_sweep"
     default_binary = Path(__file__).resolve().parents[1] / "target" / "release" / "examples" / name
     parser.add_argument(
-        "--binary", type=Path, default=default_binary, help="path to the built funfoobar binary"
+        "--binary", type=Path, default=default_binary, help="path to the built oom_check_sweep example"
     )
     args = parser.parse_args()
     binary = args.binary.resolve()
@@ -39,14 +39,14 @@ def main():
             text=True,
         )
         marker = result.stderr.strip()
-        if result.returncode or marker not in ("", "foo", "Bar"):
-            raise RuntimeError(f"funfoobar {even} {odd} exited {result.returncode}: {marker}")
+        if result.returncode or marker not in ("", "even thread", "odd thread"):
+            raise RuntimeError(f"oom_check_sweep {even} {odd} exited {result.returncode}: {marker}")
         print(f"{phase}\t{even}\t{odd}\t{marker or '-'}", flush=True)
         return marker
 
     print("phase\teven\todd\twinner", flush=True)
-    even = sweep_up(trial, "even", "foo")
-    odd = sweep_up(trial, "odd", "Bar")
+    even = sweep_up(trial, "even", "even thread")
+    odd = sweep_up(trial, "odd", "odd thread")
     print(f"Allocations measured: even {even}, odd {odd}", file=sys.stderr)
 
     for step in range(max(even, odd) + 1):

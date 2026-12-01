@@ -19,8 +19,10 @@ use brotli::enc::{
 use brotli::{Allocator, CheckedAllocator};
 
 const WORKERS: usize = 2;
+// What each worker prints when its countdown wins the race.
+const WORKER_NAMES: [&str; WORKERS] = ["even thread", "odd thread"];
 const QUALITY_ERROR: &str = "quality must be an integer from 0 to 11 or 9.5";
-const USAGE: &str = "funfoobar [--count-only] [-q LEVEL | --quality LEVEL] <file> <even-countdown> <odd-countdown>\n\
+const USAGE: &str = "oom_check_sweep [--count-only] [-q LEVEL | --quality LEVEL] <file> <even-countdown> <odd-countdown>\n\
     LEVEL is an integer from 0 to 11 or 9.5. The default is 11. Example: -q9.5.\n\
     Prints the winner to stderr and fails its allocation. A zero countdown is disabled.\n\
     Use --count-only to keep the allocation and write compressed data to stdout.";
@@ -49,7 +51,7 @@ impl Race {
         if !*announced {
             *announced = true;
             drop(announced);
-            eprintln!("{}", if worker == 0 { "foo" } else { "Bar" });
+            eprintln!("{}", WORKER_NAMES[worker]);
             return true;
         }
         false
