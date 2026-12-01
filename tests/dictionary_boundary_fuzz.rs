@@ -36,7 +36,7 @@ mod harness {
     fn decompress_with_dict(compressed: &[u8], dictionary: &[u8]) -> Result<Vec<u8>, String> {
         let mut dict_mem = CheckedAllocator(StandardAlloc::default())
             .try_alloc_cell::<u8>(dictionary.len())
-            .ok_or("failed to allocate the decompression dictionary")?;
+            .map_err(|_| "failed to allocate the decompression dictionary")?;
         dict_mem.slice_mut().copy_from_slice(dictionary);
         let mut decoder = Decompressor::new_with_custom_dict(compressed, 4096, dict_mem);
         let mut plain = Vec::new();

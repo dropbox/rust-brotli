@@ -15,6 +15,7 @@ use super::static_dict::{
 use super::util::{floatX, Log2FloorNonZero};
 use crate::memory as alloc;
 use crate::memory::try_alloc_cell;
+use crate::memory::AllocError;
 use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
 
 pub static kInvalidMatch: u32 = 0x0fff_ffff;
@@ -1973,17 +1974,17 @@ fn SearchInStaticDictionary<HasherType: AnyHasher>(
 fn try_clone_hasher_table<T: Copy, Alloc: Allocator<T>>(
     alloc: &mut Alloc,
     table: &[T],
-) -> Option<Alloc::AllocatedMemory> {
+) -> Result<Alloc::AllocatedMemory, AllocError> {
     let mut clone = try_alloc_cell(alloc, table.len())?;
     clone.slice_mut()[..table.len()].copy_from_slice(table);
-    Some(clone)
+    Ok(clone)
 }
 
 macro_rules! impl_basic_hasher_clone {
     ($sub:ident) => {
         impl<Alloc: Allocator<u16> + Allocator<u32>> BasicHasher<$sub<Alloc>> {
-            fn try_clone_with_alloc(&self, alloc: &mut Alloc) -> Option<Self> {
-                Some(Self {
+            fn try_clone_with_alloc(&self, alloc: &mut Alloc) -> Result<Self, AllocError> {
+                Ok(Self {
                     GetHasherCommon: self.GetHasherCommon.clone(),
                     buckets_: $sub {
                         buckets_: try_clone_hasher_table(alloc, self.buckets_.slice())?,
@@ -2013,25 +2014,28 @@ fn try_clone_hasher_tables<Alloc: Allocator<u16> + Allocator<u32>>(
     alloc: &mut Alloc,
     num: &[u16],
     buckets: &[u32],
-) -> Option<(
-    <Alloc as Allocator<u16>>::AllocatedMemory,
-    <Alloc as Allocator<u32>>::AllocatedMemory,
-)> {
+) -> Result<
+    (
+        <Alloc as Allocator<u16>>::AllocatedMemory,
+        <Alloc as Allocator<u32>>::AllocatedMemory,
+    ),
+    AllocError,
+> {
     let num = try_clone_hasher_table(alloc, num)?;
     match try_clone_hasher_table(alloc, buckets) {
-        Some(buckets) => Some((num, buckets)),
-        None => {
+        Ok(buckets) => Ok((num, buckets)),
+        Err(AllocError) => {
             <Alloc as Allocator<u16>>::free_cell(alloc, num);
-            None
+            Err(AllocError)
         }
     }
 }
 
 impl<Alloc: Allocator<u16> + Allocator<u32>> H9<Alloc> {
-    fn try_clone_with_alloc(&self, alloc: &mut Alloc) -> Option<Self> {
+    fn try_clone_with_alloc(&self, alloc: &mut Alloc) -> Result<Self, AllocError> {
         let (num, buckets) =
             try_clone_hasher_tables(alloc, self.num_.slice(), self.buckets_.slice())?;
-        Some(Self {
+        Ok(Self {
             num_: num,
             buckets_: buckets,
             dict_search_stats_: self.dict_search_stats_.clone(),
@@ -2048,10 +2052,10 @@ impl<Alloc: Allocator<u16> + Allocator<u32>> CloneWithAlloc<Alloc> for H9<Alloc>
 impl<Special: AdvHashSpecialization + Sized + Clone, Alloc: Allocator<u16> + Allocator<u32>>
     AdvHasher<Special, Alloc>
 {
-    fn try_clone_with_alloc(&self, alloc: &mut Alloc) -> Option<Self> {
+    fn try_clone_with_alloc(&self, alloc: &mut Alloc) -> Result<Self, AllocError> {
         let (num, buckets) =
             try_clone_hasher_tables(alloc, self.num.slice(), self.buckets.slice())?;
-        Some(Self {
+        Ok(Self {
             GetHasherCommon: self.GetHasherCommon.clone(),
             specialization: self.specialization.clone(),
             num,
@@ -2135,7 +2139,7 @@ impl<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>> PartialEq<UnionHasher
     }
 }
 impl<Alloc: Allocator<u16> + Allocator<u32>> UnionHasher<Alloc> {
-    pub(crate) fn try_clone_with_alloc(&self, alloc: &mut Alloc) -> Option<Self> {
+    pub(crate) fn try_clone_with_alloc(&self, alloc: &mut Alloc) -> Result<Self, AllocError> {
         match self {
             Self::H2(hasher) => hasher.try_clone_with_alloc(alloc).map(Self::H2),
             Self::H3(hasher) => hasher.try_clone_with_alloc(alloc).map(Self::H3),
@@ -2147,7 +2151,7 @@ impl<Alloc: Allocator<u16> + Allocator<u32>> UnionHasher<Alloc> {
             Self::H54(hasher) => hasher.try_clone_with_alloc(alloc).map(Self::H54),
             Self::H9(hasher) => hasher.try_clone_with_alloc(alloc).map(Self::H9),
             Self::H10(hasher) => hasher.try_clone_with_alloc(alloc).map(Self::H10),
-            Self::Uninit => Some(Self::Uninit),
+            Self::Uninit => Ok(Self::Uninit),
         }
     }
 }
@@ -2568,7 +2572,7 @@ pub fn BrotliCreateBackwardReferences<
         num_commands,
         num_literals,
     )
-    .is_none()
+    .is_err()
     {
         *last_insert_len = last_insert_len.wrapping_add(num_bytes);
     }
@@ -2595,7 +2599,7 @@ pub(crate) fn try_create_backward_references<
     commands: &mut [Command],
     num_commands: &mut usize,
     num_literals: &mut usize,
-) -> Option<()> {
+) -> Result<(), AllocError> {
     match (hasher_union) {
         &mut UnionHasher::Uninit => panic!("working with uninitialized hash map"),
         &mut UnionHasher::H10(ref mut hasher) => {
@@ -2806,5 +2810,5 @@ pub(crate) fn try_create_backward_references<
             num_literals,
         ),
     }
-    Some(())
+    Ok(())
 }

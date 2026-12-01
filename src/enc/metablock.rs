@@ -22,6 +22,7 @@ use super::histogram::{
 };
 use crate::enc::floatX;
 use crate::memory as alloc;
+use crate::memory::AllocError;
 use crate::memory::{alloc_default, try_alloc_cell};
 use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
 
@@ -180,7 +181,7 @@ pub(crate) fn try_build_meta_block<Alloc: BrotliAlloc>(
     cmd_scratch_space: &mut <HistogramCommand as CostAccessors>::i32vec,
     dst_scratch_space: &mut <HistogramDistance as CostAccessors>::i32vec,
     mb: &mut MetaBlockSplit<Alloc>,
-) -> Option<()> {
+) -> Result<(), AllocError> {
     static kMaxNumberOfHistograms: usize = 256usize;
     let mut ndirect_msb: u32 = 0;
     let mut check_orig = true;
@@ -343,7 +344,7 @@ pub(crate) fn try_build_meta_block<Alloc: BrotliAlloc>(
             mb.distance_context_map.slice_mut(),
         )
     })();
-    if result.is_none() {
+    if result.is_err() {
         <Alloc as Allocator<ContextType>>::free_cell(alloc, literal_context_modes);
         <Alloc as Allocator<HistogramLiteral>>::free_cell(alloc, literal_histograms);
     }
@@ -445,7 +446,7 @@ fn InitBlockSplitter<
     split: &mut BlockSplit<Alloc>,
     histograms: &mut <Alloc as Allocator<HistogramType>>::AllocatedMemory,
     histograms_size: &mut usize,
-) -> Option<BlockSplitter> {
+) -> Result<BlockSplitter, AllocError> {
     let max_num_blocks: usize = num_symbols.wrapping_div(min_block_size).wrapping_add(1);
     let max_num_types: usize = min(max_num_blocks, (256i32 + 1i32) as usize);
     let mut xself = BlockSplitter {
@@ -473,7 +474,7 @@ fn InitBlockSplitter<
     HistogramClear(&mut histograms.slice_mut()[0]);
     xself.last_histogram_ix_[0] = 0;
     xself.last_histogram_ix_[1] = 0;
-    Some(xself)
+    Ok(xself)
 }
 fn InitContextBlockSplitter<
     Alloc: alloc::Allocator<u8> + alloc::Allocator<u32> + alloc::Allocator<HistogramLiteral>,
@@ -487,7 +488,7 @@ fn InitContextBlockSplitter<
     split: &mut BlockSplit<Alloc>,
     histograms: &mut <Alloc as Allocator<HistogramLiteral>>::AllocatedMemory,
     histograms_size: &mut usize,
-) -> Option<ContextBlockSplitter> {
+) -> Result<ContextBlockSplitter, AllocError> {
     let max_num_blocks: usize = num_symbols.wrapping_div(min_block_size).wrapping_add(1);
 
     assert!(num_contexts <= BROTLI_MAX_STATIC_CONTEXTS);
@@ -515,7 +516,7 @@ fn InitContextBlockSplitter<
     ClearHistograms(&mut histograms.slice_mut()[0..], num_contexts);
     xself.last_histogram_ix_[0] = 0;
     xself.last_histogram_ix_[1] = 0;
-    Some(xself)
+    Ok(xself)
 }
 
 fn BlockSplitterFinishBlock<
@@ -636,7 +637,7 @@ fn ContextBlockSplitterFinishBlock<
     histograms: &mut [HistogramLiteral],
     histograms_size: &mut usize,
     is_final: bool,
-) -> Option<()> {
+) -> Result<(), AllocError> {
     let num_contexts: usize = xself.num_contexts_;
     if xself.block_size_ < xself.min_block_size_ {
         xself.block_size_ = xself.min_block_size_;
@@ -759,7 +760,7 @@ fn ContextBlockSplitterFinishBlock<
         *histograms_size = split.num_types.wrapping_mul(num_contexts);
         split.num_blocks = xself.num_blocks_;
     }
-    Some(())
+    Ok(())
 }
 
 fn BlockSplitterAddSymbol<
@@ -789,7 +790,7 @@ fn ContextBlockSplitterAddSymbol<
     histograms_size: &mut usize,
     symbol: usize,
     context: usize,
-) -> Option<()> {
+) -> Result<(), AllocError> {
     HistogramAddItem(
         &mut histograms[xself.curr_histogram_ix_.wrapping_add(context)],
         symbol,
@@ -798,7 +799,7 @@ fn ContextBlockSplitterAddSymbol<
     if xself.block_size_ == xself.target_block_size_ {
         ContextBlockSplitterFinishBlock(xself, m, split, histograms, histograms_size, false)?;
     }
-    Some(())
+    Ok(())
 }
 
 fn MapStaticContexts<
@@ -812,7 +813,7 @@ fn MapStaticContexts<
     num_contexts: usize,
     static_context_map: &[u32],
     mb: &mut MetaBlockSplit<Alloc>,
-) -> Option<()> {
+) -> Result<(), AllocError> {
     mb.literal_context_map_size = mb.literal_split.num_types << 6;
     let new_literal_context_map = try_alloc_cell::<u32, _>(m32, mb.literal_context_map_size)?;
     <Alloc as Allocator<u32>>::free_cell(
@@ -826,7 +827,7 @@ fn MapStaticContexts<
                 offset.wrapping_add(static_context_map[j]);
         }
     }
-    Some(())
+    Ok(())
 }
 pub fn BrotliBuildMetaBlockGreedyInternal<
     Alloc: alloc::Allocator<u8>
@@ -884,7 +885,7 @@ pub(crate) fn try_build_meta_block_greedy<
     commands: &[Command],
     n_commands: usize,
     mb: &mut MetaBlockSplit<Alloc>,
-) -> Option<()> {
+) -> Result<(), AllocError> {
     let mut lit_blocks: LitBlocks;
     let mut cmd_blocks: BlockSplitter;
     let mut dist_blocks: BlockSplitter;
@@ -1028,7 +1029,7 @@ pub(crate) fn try_build_meta_block_greedy<
     if num_contexts > 1 {
         MapStaticContexts(alloc, num_contexts, static_context_map, mb)?;
     }
-    Some(())
+    Ok(())
 }
 pub fn BrotliBuildMetaBlockGreedy<
     Alloc: alloc::Allocator<u8>

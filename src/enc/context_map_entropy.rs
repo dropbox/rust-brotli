@@ -6,6 +6,7 @@ use super::util::{floatX, FastLog2u16};
 use super::weights::{Weights, BLEND_FIXED_POINT_PRECISION};
 use super::{find_stride, interface};
 use crate::memory as alloc;
+use crate::memory::AllocError;
 use crate::memory::{alloc_default, try_alloc_cell};
 use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
 
@@ -303,14 +304,14 @@ impl<'a, Alloc: alloc::Allocator<u16> + alloc::Allocator<u32> + alloc::Allocator
         Self::try_new(m16, input, stride, prediction_mode, cdf_detection_quality)
             .expect("failed to allocate context map entropy priors")
     }
-    /// Returns `None`, with nothing left allocated, if the prior tables cannot be allocated.
+    /// Returns `AllocError`, with nothing left allocated, if the prior tables cannot be allocated.
     pub fn try_new(
         m16: &mut Alloc,
         input: InputPair<'a>,
         stride: [u8; find_stride::NUM_LEAF_NODES],
         prediction_mode: interface::PredictionModeContextMap<InputReferenceMut<'a>>,
         cdf_detection_quality: u8,
-    ) -> Option<Self> {
+    ) -> Result<Self, AllocError> {
         let cdf_detect = cdf_detection_quality != 0;
         let mut ret = ContextMapEntropy::<Alloc> {
             input,
@@ -328,19 +329,19 @@ impl<'a, Alloc: alloc::Allocator<u16> + alloc::Allocator<u32> + alloc::Allocator
             singleton_costs: [[[0.0; NUM_SPEEDS_TO_TRY]; 2]; 3],
         };
         if cdf_detect {
-            if ret.try_alloc_priors(m16).is_none() {
+            if ret.try_alloc_priors(m16).is_err() {
                 ret.free(m16);
-                return None;
+                return Err(AllocError);
             }
             init_cdfs(ret.cm_priors.slice_mut());
             init_cdfs(ret.stride_priors.slice_mut());
         }
-        Some(ret)
+        Ok(ret)
     }
-    fn try_alloc_priors(&mut self, m16: &mut Alloc) -> Option<()> {
+    fn try_alloc_priors(&mut self, m16: &mut Alloc) -> Result<(), AllocError> {
         self.cm_priors = try_alloc_cell::<u16, _>(m16, CONTEXT_MAP_PRIOR_SIZE)?;
         self.stride_priors = try_alloc_cell::<u16, _>(m16, STRIDE_PRIOR_SIZE)?;
-        Some(())
+        Ok(())
     }
     pub fn take_prediction_mode(
         &mut self,

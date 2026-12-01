@@ -7,6 +7,7 @@ use super::ir_interpret::{push_base, IRInterpreter};
 use super::prior_eval::DEFAULT_SPEED;
 use super::util::{floatX, FastLog2u16};
 use crate::memory as alloc;
+use crate::memory::AllocError;
 use crate::memory::{alloc_default, try_alloc_cell};
 use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
 const NIBBLE_PRIOR_SIZE: usize = 16;
@@ -119,13 +120,13 @@ impl<'a, Alloc: alloc::Allocator<u16> + alloc::Allocator<u32> + alloc::Allocator
         Self::try_new(alloc, input, prediction_mode, params)
             .expect("failed to allocate stride evaluation buffers")
     }
-    /// Returns `None` if the allocator cannot supply the score and prior tables.
+    /// Returns `AllocError` if the allocator cannot supply the score and prior tables.
     pub fn try_new(
         alloc: &'a mut Alloc,
         input: InputPair<'a>,
         prediction_mode: &'a interface::PredictionModeContextMap<InputReferenceMut<'a>>,
         params: &BrotliEncoderParams,
-    ) -> Option<Self> {
+    ) -> Result<Self, AllocError> {
         let mut stride_speed = prediction_mode.stride_context_speed();
         if stride_speed[0] == (0, 0) {
             stride_speed[0] = params.literal_adaptation[0]
@@ -158,7 +159,7 @@ impl<'a, Alloc: alloc::Allocator<u16> + alloc::Allocator<u32> + alloc::Allocator
             *stride_prior = try_alloc_cell::<u16, _>(ret.alloc, STRIDE_PRIOR_SIZE)?;
             local_init_cdfs(stride_prior.slice_mut());
         }
-        Some(ret)
+        Ok(ret)
     }
     /// Whether growing the score table failed; the scores are then incomplete.
     pub fn allocation_failed(&self) -> bool {
@@ -262,8 +263,8 @@ impl<'a, Alloc: alloc::Allocator<u16> + alloc::Allocator<u32> + alloc::Allocator
         if (self.cur_score_epoch + 1) * 8 + 7 >= self.score.slice().len() {
             let new_len = self.score.slice().len() * 2;
             let mut new_score = match try_alloc_cell::<floatX, _>(self.alloc, new_len) {
-                Some(new_score) => new_score,
-                None => {
+                Ok(new_score) => new_score,
+                Err(AllocError) => {
                     // Keep scoring into the current epoch so indexing stays in bounds.
                     self.allocation_failed = true;
                     return;

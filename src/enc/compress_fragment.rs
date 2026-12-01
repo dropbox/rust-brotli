@@ -19,6 +19,7 @@ use super::util::{FastLog2, Log2FloorNonZero};
 use crate::enc::compress_fragment_two_pass::store_meta_block_header;
 use crate::enc::floatX;
 use crate::memory as alloc;
+use crate::memory::AllocError;
 
 //static kHashMul32: u32 = 0x1e35a7bdu32;
 
@@ -46,7 +47,7 @@ fn BuildAndStoreLiteralPrefixCode<AllocHT: alloc::Allocator<HuffmanTree>>(
     bits: &mut [u16],
     storage_ix: &mut usize,
     storage: &mut [u8],
-) -> Option<usize> {
+) -> Result<usize, AllocError> {
     let mut histogram: [u32; 256] = [0; 256];
     let mut histogram_total: usize;
     let mut i: usize;
@@ -118,11 +119,9 @@ fn BuildAndStoreLiteralPrefixCode<AllocHT: alloc::Allocator<HuffmanTree>>(
                     .wrapping_add(histogram[i].wrapping_mul(depths[i] as u32) as usize);
             }
         }
-        Some(
-            literal_ratio
-                .wrapping_mul(125)
-                .wrapping_div(histogram_total),
-        )
+        Ok(literal_ratio
+            .wrapping_mul(125)
+            .wrapping_div(histogram_total))
     }
 }
 #[derive(PartialEq, Eq, Copy, Clone)]
@@ -662,7 +661,7 @@ fn compress_fragment_fast_impl<AllocHT: alloc::Allocator<HuffmanTree>>(
     cmd_code: &mut [u8],
     storage_ix: &mut usize,
     storage: &mut [u8],
-) -> Option<()> {
+) -> Result<(), AllocError> {
     let mut cmd_histo = [0u32; 128];
     let mut ip_end = 0usize;
     let mut next_emit = 0usize;
@@ -1048,7 +1047,7 @@ fn compress_fragment_fast_impl<AllocHT: alloc::Allocator<HuffmanTree>>(
             cmd_code,
         );
     }
-    Some(())
+    Ok(())
 }
 
 macro_rules! compress_specialization {
@@ -1065,7 +1064,7 @@ macro_rules! compress_specialization {
             cmd_code: &mut [u8],
             storage_ix: &mut usize,
             storage: &mut [u8],
-        ) -> Option<()> {
+        ) -> Result<(), AllocError> {
             compress_fragment_fast_impl(
                 mht,
                 input,
@@ -1102,14 +1101,14 @@ pub(crate) fn try_compress_fragment_fast<AllocHT: alloc::Allocator<HuffmanTree>>
     cmd_code: &mut [u8],
     storage_ix: &mut usize,
     storage: &mut [u8],
-) -> Option<()> {
+) -> Result<(), AllocError> {
     let initial_storage_ix: usize = *storage_ix;
     let table_bits: usize = Log2FloorNonZero(table_size as u64) as usize;
     if input_size == 0usize {
         BrotliWriteBits(1usize, 1, storage_ix, storage);
         BrotliWriteBits(1usize, 1, storage_ix, storage);
         *storage_ix = storage_ix.wrapping_add(7u32 as usize) & !7u32 as usize;
-        return Some(());
+        return Ok(());
     }
     if table_bits == 9usize {
         BrotliCompressFragmentFastImpl9(
@@ -1179,5 +1178,5 @@ pub(crate) fn try_compress_fragment_fast<AllocHT: alloc::Allocator<HuffmanTree>>
         BrotliWriteBits(1usize, 1, storage_ix, storage);
         *storage_ix = storage_ix.wrapping_add(7u32 as usize) & !7u32 as usize;
     }
-    Some(())
+    Ok(())
 }

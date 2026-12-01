@@ -9,6 +9,7 @@ use super::ir_interpret::{push_base, IRInterpreter};
 use super::util::{floatX, FastLog2u16};
 use super::{find_stride, interface, s16, v8};
 use crate::memory as alloc;
+use crate::memory::AllocError;
 use crate::memory::{alloc_default, try_alloc_cell};
 use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
 
@@ -405,14 +406,14 @@ impl<'a, Alloc: alloc::Allocator<s16> + alloc::Allocator<u32> + alloc::Allocator
         Self::try_new(alloc, input, stride, prediction_mode, params)
             .expect("failed to allocate prior evaluation tables")
     }
-    /// Returns `None`, with nothing left allocated, if the prior tables cannot be allocated.
+    /// Returns `AllocError`, with nothing left allocated, if the prior tables cannot be allocated.
     pub fn try_new(
         alloc: &mut Alloc,
         input: InputPair<'a>,
         stride: [u8; find_stride::NUM_LEAF_NODES],
         prediction_mode: interface::PredictionModeContextMap<InputReferenceMut<'a>>,
         params: &BrotliEncoderParams,
-    ) -> Option<Self> {
+    ) -> Result<Self, AllocError> {
         let do_alloc = params.prior_bitmask_detection != 0;
         let mut cm_speed = prediction_mode.context_map_speed();
         let mut stride_speed = prediction_mode.stride_context_speed();
@@ -462,9 +463,9 @@ impl<'a, Alloc: alloc::Allocator<s16> + alloc::Allocator<u32> + alloc::Allocator
             cm_speed,
             stride_speed,
         };
-        if do_alloc && ret.try_alloc_tables(alloc).is_none() {
+        if do_alloc && ret.try_alloc_tables(alloc).is_err() {
             ret.free(alloc);
-            return None;
+            return Err(AllocError);
         }
         init_cdfs(ret.cm_priors.slice_mut());
         init_cdfs(ret.slow_cm_priors.slice_mut());
@@ -475,9 +476,9 @@ impl<'a, Alloc: alloc::Allocator<s16> + alloc::Allocator<u32> + alloc::Allocator
         init_cdfs(ret.stride_priors[3].slice_mut());
         //init_cdfs(ret.stride_priors[4].slice_mut());
         init_cdfs(ret.adv_priors.slice_mut());
-        Some(ret)
+        Ok(ret)
     }
-    fn try_alloc_tables(&mut self, alloc: &mut Alloc) -> Option<()> {
+    fn try_alloc_tables(&mut self, alloc: &mut Alloc) -> Result<(), AllocError> {
         self.cm_priors = try_alloc_cell::<s16, _>(alloc, CONTEXT_MAP_PRIOR_SIZE)?;
         self.slow_cm_priors = try_alloc_cell::<s16, _>(alloc, CONTEXT_MAP_PRIOR_SIZE)?;
         self.fast_cm_priors = try_alloc_cell::<s16, _>(alloc, CONTEXT_MAP_PRIOR_SIZE)?;
@@ -486,7 +487,7 @@ impl<'a, Alloc: alloc::Allocator<s16> + alloc::Allocator<u32> + alloc::Allocator
         }
         self.adv_priors = try_alloc_cell::<s16, _>(alloc, ADV_PRIOR_SIZE)?;
         self.score = try_alloc_cell::<v8, _>(alloc, 8192)?;
-        Some(())
+        Ok(())
     }
     pub fn choose_bitmask(&mut self) {
         let epsilon = 6.0;

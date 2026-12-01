@@ -13,6 +13,7 @@ use super::static_dict::{
 };
 use super::util::{floatX, Log2FloorNonZero};
 use crate::memory as alloc;
+use crate::memory::AllocError;
 static kCompressFragmentTwoPassBlockSize: usize = (1i32 << 17) as usize;
 
 // returns number of commands inserted
@@ -524,7 +525,7 @@ fn StoreCommands<AllocHT: alloc::Allocator<HuffmanTree>>(
     num_commands: usize,
     storage_ix: &mut usize,
     storage: &mut [u8],
-) -> Option<()> {
+) -> Result<(), AllocError> {
     static kNumExtraBits: [u32; 128] = [
         0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24, 0, 0, 0, 0, 0,
         0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6,
@@ -627,7 +628,7 @@ fn StoreCommands<AllocHT: alloc::Allocator<HuffmanTree>>(
             literals = &literals[insert as usize..];
         }
     }
-    Some(())
+    Ok(())
 }
 
 fn EmitUncompressedMetaBlock(
@@ -657,7 +658,7 @@ fn compress_fragment_two_pass_impl<AllocHT: alloc::Allocator<HuffmanTree>>(
     min_match: usize,
     storage_ix: &mut usize,
     storage: &mut [u8],
-) -> Option<()> {
+) -> Result<(), AllocError> {
     let mut input_index: usize = 0usize;
     while input_size > 0usize {
         let block_size: usize = min(input_size, kCompressFragmentTwoPassBlockSize);
@@ -698,7 +699,7 @@ fn compress_fragment_two_pass_impl<AllocHT: alloc::Allocator<HuffmanTree>>(
         input_index = input_index.wrapping_add(block_size);
         input_size = input_size.wrapping_sub(block_size);
     }
-    Some(())
+    Ok(())
 }
 
 macro_rules! compress_specialization {
@@ -713,7 +714,7 @@ macro_rules! compress_specialization {
             table: &mut [i32],
             storage_ix: &mut usize,
             storage: &mut [u8],
-        ) -> Option<()> {
+        ) -> Result<(), AllocError> {
             let min_match = if $table_bits <= 15 { 4 } else { 6 };
             compress_fragment_two_pass_impl(
                 mht,
@@ -764,7 +765,7 @@ pub(crate) fn try_compress_fragment_two_pass<AllocHT: alloc::Allocator<HuffmanTr
     table_size: usize,
     storage_ix: &mut usize,
     storage: &mut [u8],
-) -> Option<()> {
+) -> Result<(), AllocError> {
     let initial_storage_ix: usize = *storage_ix;
     let table_bits: usize = Log2FloorNonZero(table_size as u64) as usize;
     if table_bits == 8usize {
@@ -906,5 +907,5 @@ pub(crate) fn try_compress_fragment_two_pass<AllocHT: alloc::Allocator<HuffmanTr
         BrotliWriteBits(1, 1, storage_ix, storage);
         *storage_ix = storage_ix.wrapping_add(7u32 as usize) & !7u32 as usize;
     }
-    Some(())
+    Ok(())
 }

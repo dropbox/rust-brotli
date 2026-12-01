@@ -22,6 +22,7 @@ use crate::enc::static_dict::{
 };
 use crate::enc::util::{floatX, FastLog2, FastLog2f64};
 use crate::memory::try_alloc_cell;
+use crate::memory::AllocError;
 
 const BROTLI_WINDOW_GAP: usize = 16;
 const BROTLI_MAX_STATIC_DICTIONARY_MATCH_LEN: usize = 37;
@@ -202,22 +203,28 @@ impl Default for StartPosQueue {
 }
 
 impl<AllocF: Allocator<floatX>> ZopfliCostModel<AllocF> {
-    fn try_init(m: &mut AllocF, dist: &BrotliDistanceParams, num_bytes: usize) -> Option<Self> {
-        let literal_count = num_bytes.checked_add(2)?;
+    fn try_init(
+        m: &mut AllocF,
+        dist: &BrotliDistanceParams,
+        num_bytes: usize,
+    ) -> Result<Self, AllocError> {
+        let literal_count = num_bytes.checked_add(2).ok_or(AllocError)?;
         let distance_count = if dist.alphabet_size == 0 {
             0
         } else {
-            num_bytes.checked_add(dist.alphabet_size as usize)?
+            num_bytes
+                .checked_add(dist.alphabet_size as usize)
+                .ok_or(AllocError)?
         };
         let literal_costs = try_alloc_cell(m, literal_count)?;
         let cost_dist = match try_alloc_cell(m, distance_count) {
-            Some(memory) => memory,
-            None => {
+            Ok(memory) => memory,
+            Err(AllocError) => {
                 m.free_cell(literal_costs);
-                return None;
+                return Err(AllocError);
             }
         };
-        Some(Self {
+        Ok(Self {
             num_bytes_: num_bytes,
             cost_cmd_: [0.0; BROTLI_NUM_COMMAND_SYMBOLS],
             min_cost_cmd_: 0.0,
@@ -905,7 +912,7 @@ where
         handle,
         nodes,
     )
-    .unwrap_or_else(|| {
+    .unwrap_or_else(|_| {
         if let Some(start) = nodes.first_mut() {
             start.u = Union1::next(u32::MAX);
         }
@@ -931,13 +938,13 @@ fn try_compute_shortest_path<
     dist_cache: &[i32],
     handle: &mut H10<AllocU32, Buckets, Params>,
     nodes: &mut [ZopfliNode],
-) -> Option<usize>
+) -> Result<usize, AllocError>
 where
     Buckets: PartialEq<Buckets>,
 {
     let max_zopfli_len: usize = MaxZopfliLen(params);
     if nodes.len() <= num_bytes {
-        return None;
+        return Err(AllocError);
     }
     let mut queue: StartPosQueue;
     let mut matches = [0; MAX_NUM_MATCHES_H10];
@@ -1036,7 +1043,7 @@ where
 
     model.cleanup(m);
 
-    Some(ComputeShortestPathFromNodes(num_bytes, nodes))
+    Ok(ComputeShortestPathFromNodes(num_bytes, nodes))
 }
 
 pub fn BrotliCreateZopfliBackwardReferences<
@@ -1077,7 +1084,7 @@ pub fn BrotliCreateZopfliBackwardReferences<
         num_commands,
         num_literals,
     )
-    .is_none()
+    .is_err()
     {
         *last_insert_len = last_insert_len.wrapping_add(num_bytes);
     }
@@ -1102,12 +1109,12 @@ pub(crate) fn try_create_zopfli_backward_references<
     commands: &mut [Command],
     num_commands: &mut usize,
     num_literals: &mut usize,
-) -> Option<()>
+) -> Result<(), AllocError>
 where
     Buckets: PartialEq<Buckets>,
 {
     let max_backward_limit: usize = (1usize << params.lgwin).wrapping_sub(16);
-    let node_count = num_bytes.checked_add(1)?;
+    let node_count = num_bytes.checked_add(1).ok_or(AllocError)?;
     let mut nodes = try_alloc_cell::<ZopfliNode, _>(alloc, node_count)?;
     BrotliInitZopfliNodes(nodes.slice_mut(), node_count);
     let path = try_compute_shortest_path(
@@ -1124,7 +1131,7 @@ where
         hasher,
         nodes.slice_mut(),
     );
-    if let Some(command_count) = path {
+    if let Ok(command_count) = path {
         *num_commands = num_commands.wrapping_add(command_count);
         BrotliZopfliCreateCommands(
             num_bytes,
@@ -1371,7 +1378,7 @@ pub fn BrotliCreateHqZopfliBackwardReferences<
         num_commands,
         num_literals,
     )
-    .is_none()
+    .is_err()
     {
         *last_insert_len = last_insert_len.wrapping_add(num_bytes);
     }
@@ -1396,18 +1403,18 @@ pub(crate) fn try_create_hq_zopfli_backward_references<
     commands: &mut [Command],
     num_commands: &mut usize,
     num_literals: &mut usize,
-) -> Option<()>
+) -> Result<(), AllocError>
 where
     Buckets: PartialEq<Buckets>,
 {
     let max_backward_limit: usize = (1usize << params.lgwin).wrapping_sub(16);
-    let mut matches_size = num_bytes.checked_mul(4)?;
+    let mut matches_size = num_bytes.checked_mul(4).ok_or(AllocError)?;
     let mut num_matches = try_alloc_cell::<u32, _>(alloc, num_bytes)?;
     let mut matches = match try_alloc_cell::<u64, _>(alloc, matches_size) {
-        Some(memory) => memory,
-        None => {
+        Ok(memory) => memory,
+        Err(AllocError) => {
             <Alloc as Allocator<u32>>::free_cell(alloc, num_matches);
-            return None;
+            return Err(AllocError);
         }
     };
     let result = (|| {
@@ -1444,7 +1451,7 @@ where
                         while new_size
                             < cur_match_pos.wrapping_add(128).wrapping_add(shadow_matches)
                         {
-                            new_size = new_size.checked_mul(2)?;
+                            new_size = new_size.checked_mul(2).ok_or(AllocError)?;
                         }
                         let mut new_array = try_alloc_cell::<u64, _>(alloc, new_size)?;
                         if matches_size != 0 {
@@ -1532,13 +1539,13 @@ where
             *i = *j;
         }
         let orig_num_commands: usize = *num_commands;
-        let node_count = num_bytes.checked_add(1)?;
+        let node_count = num_bytes.checked_add(1).ok_or(AllocError)?;
         let mut nodes = try_alloc_cell::<ZopfliNode, _>(alloc, node_count)?;
         let mut model = match ZopfliCostModel::try_init(alloc, &params.dist, num_bytes) {
-            Some(model) => model,
-            None => {
+            Ok(model) => model,
+            Err(AllocError) => {
                 <Alloc as Allocator<ZopfliNode>>::free_cell(alloc, nodes);
-                return None;
+                return Err(AllocError);
             }
         };
         for i in 0usize..2usize {
@@ -1595,7 +1602,7 @@ where
         }
         model.cleanup(alloc);
         <Alloc as Allocator<ZopfliNode>>::free_cell(alloc, nodes);
-        Some(())
+        Ok(())
     })();
     <Alloc as Allocator<u64>>::free_cell(alloc, matches);
     <Alloc as Allocator<u32>>::free_cell(alloc, num_matches);

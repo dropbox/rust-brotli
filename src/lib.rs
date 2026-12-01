@@ -26,7 +26,7 @@ pub mod ffi;
 pub mod memory;
 
 pub use memory::{
-    AllocatedStackMemory, Allocator, CheckedAllocator, SliceWrapper, SliceWrapperMut,
+    AllocError, AllocatedStackMemory, Allocator, CheckedAllocator, SliceWrapper, SliceWrapperMut,
     StackAllocator,
 };
 
