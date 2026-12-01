@@ -19,8 +19,9 @@
 //! the allocation sites each case reaches. `equiv` prints each case's uncompressed-path output, to
 //! compare against another revision. `THREADS` sets the sweep's parallelism.
 //!
-//! Source lines come from backtraces, so build with line info. The release profile's LTO drops
-//! it on some platforms, so also turn LTO off:
+//! Source lines come from `std::backtrace`, so they need Rust 1.65 or later; older compilers
+//! still run every mode but report each site as `unknown`. Build with line info. The release
+//! profile's LTO drops it on some platforms, so also turn LTO off:
 //!
 //! ```text
 //! CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_LTO=false cargo run ...
@@ -28,6 +29,7 @@
 extern crate alloc_stdlib;
 extern crate brotli;
 extern crate brotli_decompressor;
+extern crate rustversion;
 
 use std::any::type_name;
 use std::cell::Cell;
@@ -59,7 +61,8 @@ thread_local! {
     // The job whose allocator last ran on this thread, to attribute panics.
     static JOB: Cell<u64> = Cell::new(0);
 }
-static PANICS: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
+/// Panics seen by the hook, by job. `main` creates it, since a `static` Mutex needs Rust 1.63.
+type PanicLog = Mutex<Vec<(u64, String)>>;
 
 #[derive(Default)]
 struct Tracker {
@@ -144,6 +147,7 @@ fn short_type(name: &str) -> &str {
 }
 
 /// Converts a backtrace location to a path in this package's `src/`, without the column.
+#[rustversion::since(1.65)]
 fn source_location(location: &str) -> Option<String> {
     let manifest_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/");
     let path = location
@@ -159,6 +163,7 @@ fn source_location(location: &str) -> Option<String> {
 }
 
 /// Returns the first encoder frame above the allocation helpers.
+#[rustversion::since(1.65)]
 fn caller_site() -> String {
     let backtrace = std::backtrace::Backtrace::force_capture().to_string();
     for line in backtrace.lines() {
@@ -177,6 +182,12 @@ fn caller_site() -> String {
             }
         }
     }
+    "unknown".into()
+}
+
+/// `std::backtrace` is stable from Rust 1.65, so older compilers cannot name the site.
+#[rustversion::before(1.65)]
+fn caller_site() -> String {
     "unknown".into()
 }
 
@@ -1089,7 +1100,9 @@ fn coverage() -> i32 {
         .flat_map(|(_, s)| s)
         .collect();
     if reached.iter().all(|site| site == "unknown") {
-        eprintln!("no source lines in backtraces; build with line info and without LTO");
+        eprintln!(
+            "no source lines in backtraces; use Rust 1.65 or later, with line info and without LTO"
+        );
         return 2;
     }
     let calls = allocation_calls();
@@ -1128,7 +1141,7 @@ impl Job {
 }
 
 /// Returns the problems with one injected failure, as (kind, detail) pairs.
-fn check(case: &Case, job_id: u64, job: &Job) -> Vec<(&'static str, String)> {
+fn check(case: &Case, job_id: u64, job: &Job, panics: &PanicLog) -> Vec<(&'static str, String)> {
     let (outcome, trackers) = run_case(
         case,
         job_id,
@@ -1139,7 +1152,7 @@ fn check(case: &Case, job_id: u64, job: &Job) -> Vec<(&'static str, String)> {
         job.worker,
     );
     let mut problems = Vec::new();
-    for (id, message) in PANICS.lock().unwrap().iter() {
+    for (id, message) in panics.lock().unwrap().iter() {
         if *id == job_id {
             problems.push(("PANIC", message.clone()));
         }
@@ -1184,7 +1197,7 @@ fn check(case: &Case, job_id: u64, job: &Job) -> Vec<(&'static str, String)> {
     problems
 }
 
-fn sweep(filter: &str) -> i32 {
+fn sweep(filter: &str, panics: &'static PanicLog) -> i32 {
     let cases = selected(filter);
     let sites = record_sites(&cases);
     let mut problems = Vec::new();
@@ -1228,39 +1241,50 @@ fn sweep(filter: &str) -> i32 {
         jobs.len(),
         threads
     );
-    let next = AtomicUsize::new(0);
-    let found = Mutex::new(Vec::new());
-    thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| loop {
-                let index = next.fetch_add(1, SeqCst);
-                let job = match jobs.get(index) {
-                    Some(job) => job,
-                    None => break,
-                };
-                // Job ids start at 2: 0 is unattributed and 1 is the baseline runs.
-                let job_problems = check(&cases[job.case], index as u64 + 2, job);
-                let site = sites
-                    .get(&(job.case, job.worker))
-                    .and_then(|sites| sites.get(job.fail_at as usize - 1))
-                    .map_or("unknown", |site| site.as_str());
-                for (kind, detail) in job_problems {
-                    found.lock().unwrap().push(format!(
-                        "{}\t{}\tw{}\t#{}\t{}\t{}\t{}",
-                        kind,
-                        cases[job.case].name,
-                        job.worker,
-                        job.fail_at,
-                        job.mode(),
-                        site,
-                        detail
-                    ));
+    // Owned threads sharing through Arc, since thread::scope needs Rust 1.63.
+    let shared = Arc::new((cases, sites, jobs));
+    let next = Arc::new(AtomicUsize::new(0));
+    let found = Arc::new(Mutex::new(Vec::new()));
+    let workers: Vec<_> = (0..threads)
+        .map(|_| {
+            let (shared, next, found) = (shared.clone(), next.clone(), found.clone());
+            thread::spawn(move || {
+                let (cases, sites, jobs) = &*shared;
+                loop {
+                    let index = next.fetch_add(1, SeqCst);
+                    let job = match jobs.get(index) {
+                        Some(job) => job,
+                        None => break,
+                    };
+                    // Job ids start at 2: 0 is unattributed and 1 is the baseline runs.
+                    let job_problems = check(&cases[job.case], index as u64 + 2, job, panics);
+                    let site = sites
+                        .get(&(job.case, job.worker))
+                        .and_then(|sites| sites.get(job.fail_at as usize - 1))
+                        .map_or("unknown", |site| site.as_str());
+                    for (kind, detail) in job_problems {
+                        found.lock().unwrap().push(format!(
+                            "{}\t{}\tw{}\t#{}\t{}\t{}\t{}",
+                            kind,
+                            cases[job.case].name,
+                            job.worker,
+                            job.fail_at,
+                            job.mode(),
+                            site,
+                            detail
+                        ));
+                    }
                 }
-            });
-        }
-    });
-    problems.extend(found.into_inner().unwrap());
-    for (id, message) in PANICS.lock().unwrap().iter() {
+            })
+        })
+        .collect();
+    // Like thread::scope, join every thread before reporting a panicked one.
+    let joined: Vec<_> = workers.into_iter().map(|worker| worker.join()).collect();
+    if joined.iter().any(|result| result.is_err()) {
+        panic!("a sweep thread panicked");
+    }
+    problems.extend(found.lock().unwrap().drain(..));
+    for (id, message) in panics.lock().unwrap().iter() {
         if *id < 2 {
             problems.push(format!("PANIC\toutside an injected run\t{}", message));
         }
@@ -1277,7 +1301,9 @@ fn sweep(filter: &str) -> i32 {
 }
 
 fn main() {
-    panic::set_hook(Box::new(|info| {
+    // Lives for the whole run: the hook and every sweep thread hold it.
+    let panics: &'static PanicLog = Box::leak(Box::new(Mutex::new(Vec::new())));
+    panic::set_hook(Box::new(move |info| {
         let job = JOB.with(|job| job.get());
         let location = info
             .location()
@@ -1289,7 +1315,7 @@ fn main() {
             .map(|message| message.to_string())
             .or_else(|| payload.downcast_ref::<String>().cloned())
             .unwrap_or_default();
-        PANICS
+        panics
             .lock()
             .unwrap()
             .push((job, format!("{} at {}", message, location)));
@@ -1297,7 +1323,7 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let filter = args.get(1).map_or("", |filter| filter.as_str());
     let status = match args.first().map(|mode| mode.as_str()) {
-        Some("sweep") => sweep(filter),
+        Some("sweep") => sweep(filter, panics),
         Some("coverage") => coverage(),
         Some("sites") => sites(filter),
         Some("equiv") => equiv(filter),
