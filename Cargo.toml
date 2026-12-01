@@ -34,7 +34,7 @@ doc = false
 name = "catbrotli"
 
 [[example]]
-name = "funfoobar"
+name = "oom_check_sweep"
 required-features = ["std"]
 
 [[example]]
