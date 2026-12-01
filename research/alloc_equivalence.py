@@ -40,9 +40,11 @@ def stage(destination, revision):
     return revision or "working tree"
 
 
-def run_probe(source, target, args):
-    cargo = ["cargo", "run", "--quiet", "--locked", "--example", "alloc_equivalence",
+def run_probe(source, target, args, locked=True):
+    cargo = ["cargo", "run", "--quiet", "--example", "alloc_equivalence",
              "--target-dir", str(target)]
+    if locked:
+        cargo.append("--locked")
     if args.offline:
         cargo.append("--offline")
     if args.release:
@@ -90,7 +92,9 @@ def main():
             )
         shutil.copy2(lock, base / "Cargo.lock")
         print(f"Comparing {base_revision} -> {candidate_revision}", flush=True)
-        old_rows = run_probe(base, base / "target", args)
+        # The base may declare fewer dependencies than the candidate's lock file, such as a
+        # dev-dependency added later. Let Cargo drop those entries; the rest stay pinned.
+        old_rows = run_probe(base, base / "target", args, locked=False)
         new_rows = run_probe(candidate, candidate / "target", args)
 
     if not old_rows or old_rows.keys() != new_rows.keys():
