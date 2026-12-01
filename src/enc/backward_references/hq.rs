@@ -876,6 +876,11 @@ fn ComputeShortestPathFromNodes(num_bytes: usize, nodes: &mut [ZopfliNode]) -> u
 }
 
 const MAX_NUM_MATCHES_H10: usize = 128;
+/// Finds the cheapest parse of `num_bytes` bytes into `nodes` and returns its command count.
+///
+/// `nodes` must hold at least `num_bytes + 1` entries initialized by `BrotliInitZopfliNodes`;
+/// a shorter slice panics. If the cost model cannot be allocated, this returns 0 and marks
+/// `nodes[0]` as the end of the path, so the caller emits the whole range as literals.
 pub fn BrotliZopfliComputeShortestPath<
     AllocU32: Allocator<u32>,
     Buckets: Allocable<u32, AllocU32> + SliceWrapperMut<u32> + SliceWrapper<u32>,
@@ -943,9 +948,6 @@ where
     Buckets: PartialEq<Buckets>,
 {
     let max_zopfli_len: usize = MaxZopfliLen(params);
-    if nodes.len() <= num_bytes {
-        return Err(AllocError);
-    }
     let mut queue: StartPosQueue;
     let mut matches = [0; MAX_NUM_MATCHES_H10];
     let store_end: usize = if num_bytes >= STORE_LOOKAHEAD_H_10 {
