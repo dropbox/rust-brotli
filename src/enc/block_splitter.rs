@@ -16,6 +16,7 @@ use super::util::FastLog2;
 use super::vectorization::{sum8i, v256, v256i, Mem256f};
 use crate::enc::floatX;
 use crate::memory as alloc;
+use crate::memory::AllocError;
 use crate::memory::{alloc_default, try_alloc_cell};
 use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
 
@@ -414,7 +415,7 @@ fn try_cluster_blocks<
     scratch_space: &mut HistogramType::i32vec,
     block_ids: &mut [u8],
     split: &mut BlockSplit<Alloc>,
-) -> Option<()>
+) -> Result<(), AllocError>
 where
     u64: core::convert::From<IntegerType>,
 {
@@ -661,10 +662,10 @@ where
             split.num_blocks = block_idx;
             split.num_types = (max_type as usize).wrapping_add(1);
         }
-        Some(())
+        Ok(())
     })();
     <Alloc as Allocator<u32>>::free_cell(alloc, new_index);
-    if result.is_none() {
+    if result.is_err() {
         <Alloc as Allocator<u32>>::free_cell(alloc, clusters);
         <Alloc as Allocator<HistogramPair>>::free_cell(alloc, pairs);
         <Alloc as Allocator<HistogramType>>::free_cell(alloc, histograms);
@@ -697,7 +698,7 @@ fn SplitByteVector<
     params: &BrotliEncoderParams,
     scratch_space: &mut HistogramType::i32vec,
     split: &mut BlockSplit<Alloc>,
-) -> Option<()>
+) -> Result<(), AllocError>
 where
     u64: core::convert::From<IntegerType>,
 {
@@ -708,14 +709,14 @@ where
     }
     if length == 0usize {
         split.num_types = 1;
-        return Some(());
+        return Ok(());
     } else if length < kMinLengthForBlockSplitting {
-        split.try_reserve(alloc, split.num_blocks.checked_add(1)?)?;
+        split.try_reserve(alloc, split.num_blocks.checked_add(1).ok_or(AllocError)?)?;
         split.num_types = 1;
         split.types.slice_mut()[split.num_blocks] = 0u8;
         split.lengths.slice_mut()[split.num_blocks] = length as u32;
         split.num_blocks = split.num_blocks.wrapping_add(1);
-        return Some(());
+        return Ok(());
     }
     let mut histograms = try_alloc_cell::<HistogramType, _>(alloc, num_histograms)?;
 
@@ -738,12 +739,13 @@ where
     let mut cost = alloc_default::<Mem256f, Alloc>();
     let mut switch_signal = alloc_default::<u8, Alloc>();
     let mut new_id = alloc_default::<u16, Alloc>();
-    let num_blocks = (|| {
+    let num_blocks = (|| -> Result<usize, AllocError> {
         let bitmaplen = (num_histograms + 7) >> 3;
         block_ids = try_alloc_cell::<u8, _>(alloc, length)?;
         insert_cost = try_alloc_cell::<floatX, _>(alloc, data_size * num_histograms)?;
         cost = try_alloc_cell::<Mem256f, _>(alloc, bitmaplen)?;
-        switch_signal = try_alloc_cell::<u8, _>(alloc, length.checked_mul(bitmaplen)?)?;
+        switch_signal =
+            try_alloc_cell::<u8, _>(alloc, length.checked_mul(bitmaplen).ok_or(AllocError)?)?;
         new_id = try_alloc_cell::<u16, _>(alloc, num_histograms)?;
 
         let mut num_blocks: usize = 0usize;
@@ -774,7 +776,7 @@ where
                 histograms.slice_mut(),
             );
         }
-        Some(num_blocks)
+        Ok(num_blocks)
     })();
     <Alloc as Allocator<floatX>>::free_cell(alloc, insert_cost);
     <Alloc as Allocator<Mem256f>>::free_cell(alloc, cost);
@@ -863,7 +865,7 @@ pub(crate) fn try_split_block<
     literal_split: &mut BlockSplit<Alloc>,
     insert_and_copy_split: &mut BlockSplit<Alloc>,
     dist_split: &mut BlockSplit<Alloc>,
-) -> Option<()> {
+) -> Result<(), AllocError> {
     {
         /*for (i, cmd) in cmds[..num_commands].iter().enumerate() {
             println_stderr!("C {:} {:} {:} {:} {:} {:}",
@@ -932,5 +934,5 @@ pub(crate) fn try_split_block<
         <Alloc as Allocator<u16>>::free_cell(alloc, distance_prefixes);
         result?;
     }
-    Some(())
+    Ok(())
 }

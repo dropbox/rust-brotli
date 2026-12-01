@@ -9,6 +9,7 @@ use crate::enc::static_dict::{
     BrotliDictionary, FindMatchLengthWithLimit, BROTLI_UNALIGNED_LOAD32,
 };
 use crate::enc::util::floatX;
+use crate::memory::AllocError;
 use crate::memory::{try_alloc_cell, try_copy_slice, Allocator, SliceWrapper, SliceWrapperMut};
 
 pub const kInfinity: floatX = 1.7e38;
@@ -45,12 +46,12 @@ pub trait Allocable<T: Copy, AllocT: Allocator<T>> {
     fn new(m: &mut AllocT, init: T) -> Self;
     fn new_uninit(m: &mut AllocT) -> Self;
 
-    /// Allocates without an initializer and returns `None` on allocation failure.
-    fn try_new_uninit(m: &mut AllocT) -> Option<Self>
+    /// Allocates without an initializer and returns `AllocError` on allocation failure.
+    fn try_new_uninit(m: &mut AllocT) -> Result<Self, AllocError>
     where
         Self: Sized,
     {
-        Some(Self::new_uninit(m))
+        Ok(Self::new_uninit(m))
     }
     fn free(&mut self, m: &mut AllocT);
 }
@@ -76,10 +77,10 @@ const BUCKET_BITS: usize = 17;
 pub struct H10Buckets<AllocU32: Allocator<u32>>(AllocU32::AllocatedMemory);
 
 impl<AllocU32: Allocator<u32>> H10Buckets<AllocU32> {
-    fn try_new(m: &mut AllocU32, initializer: u32) -> Option<Self> {
+    fn try_new(m: &mut AllocU32, initializer: u32) -> Result<Self, AllocError> {
         let mut buckets = Self::try_new_uninit(m)?;
         buckets.slice_mut().fill(initializer);
-        Some(buckets)
+        Ok(buckets)
     }
 }
 
@@ -88,9 +89,9 @@ impl<AllocU32: Allocator<u32>> Allocable<u32, AllocU32> for H10Buckets<AllocU32>
         Self::try_new(m, initializer).expect("failed to allocate H10 buckets")
     }
     fn new_uninit(m: &mut AllocU32) -> H10Buckets<AllocU32> {
-        Self::try_new_uninit(m).unwrap_or_else(|| Self(AllocU32::AllocatedMemory::default()))
+        Self::try_new_uninit(m).unwrap_or_else(|_| Self(AllocU32::AllocatedMemory::default()))
     }
-    fn try_new_uninit(m: &mut AllocU32) -> Option<Self> {
+    fn try_new_uninit(m: &mut AllocU32) -> Result<Self, AllocError> {
         try_alloc_cell(m, 1 << BUCKET_BITS).map(Self)
     }
     fn free(&mut self, m: &mut AllocU32) {
@@ -169,7 +170,7 @@ pub(crate) fn try_initialize_h10<AllocU32: Allocator<u32>>(
     params: &BrotliEncoderParams,
     ringbuffer_break: Option<core::num::NonZeroUsize>,
     input_size: usize,
-) -> Option<H10<AllocU32, H10Buckets<AllocU32>, H10DefaultParams>> {
+) -> Result<H10<AllocU32, H10Buckets<AllocU32>, H10DefaultParams>, AllocError> {
     let mut num_nodes = 1 << params.lgwin;
     if one_shot && input_size < num_nodes {
         num_nodes = input_size;
@@ -178,13 +179,13 @@ pub(crate) fn try_initialize_h10<AllocU32: Allocator<u32>>(
     let invalid_pos = 0u32.wrapping_sub(window_mask);
     let mut buckets = H10Buckets::try_new(m32, invalid_pos)?;
     let forest = match try_alloc_cell(m32, num_nodes * 2) {
-        Some(forest) => forest,
-        None => {
+        Ok(forest) => forest,
+        Err(AllocError) => {
             buckets.free(m32);
-            return None;
+            return Err(AllocError);
         }
     };
-    Some(H10 {
+    Ok(H10 {
         common: Struct1 {
             params: params.hasher,
             is_prepared_: 1,
@@ -213,21 +214,21 @@ where
         self.buckets_.free(m32);
     }
 
-    pub(crate) fn try_clone_with_alloc(&self, m: &mut AllocU32) -> Option<Self> {
+    pub(crate) fn try_clone_with_alloc(&self, m: &mut AllocU32) -> Result<Self, AllocError> {
         let mut buckets = Buckets::try_new_uninit(m)?;
         if buckets.slice().len() != self.buckets_.slice().len() {
             buckets.free(m);
-            return None;
+            return Err(AllocError);
         }
         buckets.slice_mut().clone_from_slice(self.buckets_.slice());
         let forest = match try_copy_slice(m, self.forest.slice()) {
-            Some(forest) => forest,
-            None => {
+            Ok(forest) => forest,
+            Err(AllocError) => {
                 buckets.free(m);
-                return None;
+                return Err(AllocError);
             }
         };
-        Some(Self {
+        Ok(Self {
             window_mask_: self.window_mask_,
             common: self.common.clone(),
             buckets_: buckets,

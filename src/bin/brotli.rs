@@ -200,10 +200,10 @@ where
     let mut alloc_u8 = CheckedAllocator(HeapAllocator::default());
     let mut input_buffer = alloc_u8
         .try_alloc_cell::<u8>(buffer_size)
-        .ok_or(ErrorKind::OutOfMemory)?;
+        .map_err(|_| ErrorKind::OutOfMemory)?;
     let mut output_buffer = alloc_u8
         .try_alloc_cell::<u8>(buffer_size)
-        .ok_or(ErrorKind::OutOfMemory)?;
+        .map_err(|_| ErrorKind::OutOfMemory)?;
     brotli::BrotliDecompressCustomIoCustomDict(
         &mut IoReaderWrapper::<InputType>(r),
         &mut IoWriterWrapper::<OutputType>(w),
@@ -270,10 +270,10 @@ where
     }
     let mut input_buffer = alloc_u8
         .try_alloc_cell(buffer_size)
-        .ok_or(ErrorKind::OutOfMemory)?;
+        .map_err(|_| ErrorKind::OutOfMemory)?;
     let mut output_buffer = alloc_u8
         .try_alloc_cell(buffer_size)
-        .ok_or(ErrorKind::OutOfMemory)?;
+        .map_err(|_| ErrorKind::OutOfMemory)?;
     match brotli::BrotliDecompressCustomIo(
         &mut IoReaderWrapper::<InputType>(r),
         &mut IoWriterWrapper::<OutputType>(w),
@@ -428,10 +428,10 @@ where
     let mut alloc_u8 = CheckedAllocator(HeapAllocator::default());
     let mut input_buffer = alloc_u8
         .try_alloc_cell::<u8>(buffer_size)
-        .ok_or(ErrorKind::OutOfMemory)?;
+        .map_err(|_| ErrorKind::OutOfMemory)?;
     let mut output_buffer = alloc_u8
         .try_alloc_cell::<u8>(buffer_size)
-        .ok_or(ErrorKind::OutOfMemory)?;
+        .map_err(|_| ErrorKind::OutOfMemory)?;
     let mut log =
         |pm: &mut brotli::interface::PredictionModeContextMap<brotli::InputReferenceMut>,
          data: &mut [brotli::interface::Command<brotli::SliceOffset>],

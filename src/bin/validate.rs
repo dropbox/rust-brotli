@@ -137,7 +137,7 @@ pub fn compress_validate<InputType: Read, OutputType: Write>(
     let mut m8 = CheckedAllocator(HeapAllocator::default());
     let buffer = m8
         .try_alloc_cell::<u8>(buffer_size)
-        .ok_or(ErrorKind::OutOfMemory)?;
+        .map_err(|_| ErrorKind::OutOfMemory)?;
     // FIXME: could reuse the dictionary to seed the compressor, but that violates the abstraction right now
     // also dictionaries are not very popular since they are mostly an internal concept, given their deprecation in
     // the standard brotli spec

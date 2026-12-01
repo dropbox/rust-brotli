@@ -2,6 +2,7 @@ use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
 use core::cmp::min;
 
 use crate::memory as alloc;
+use crate::memory::AllocError;
 use core;
 
 use super::bit_cost::BrotliPopulationCost;
@@ -335,7 +336,7 @@ fn try_histogram_reindex<
     out: &mut [HistogramType],
     symbols: &mut [u32],
     length: usize,
-) -> Option<usize> {
+) -> Result<usize, AllocError> {
     static kInvalidIndex: u32 = u32::MAX;
     let mut new_index = try_alloc_cell::<u32, _>(alloc, length)?;
     let mut next_index: u32;
@@ -350,10 +351,10 @@ fn try_histogram_reindex<
         }
     }
     let mut tmp = match try_alloc_cell::<HistogramType, _>(alloc, next_index as usize) {
-        Some(tmp) => tmp,
-        None => {
+        Ok(tmp) => tmp,
+        Err(AllocError) => {
             <Alloc as Allocator<u32>>::free_cell(alloc, new_index);
-            return None;
+            return Err(AllocError);
         }
     };
     next_index = 0u32;
@@ -373,7 +374,7 @@ fn try_histogram_reindex<
     {
         <Alloc as Allocator<HistogramType>>::free_cell(alloc, tmp)
     }
-    Some(next_index as usize)
+    Ok(next_index as usize)
 }
 
 pub fn BrotliClusterHistograms<
@@ -414,11 +415,11 @@ pub(crate) fn try_cluster_histograms<
     out: &mut [HistogramType],
     out_size: &mut usize,
     histogram_symbols: &mut [u32],
-) -> Option<()> {
+) -> Result<(), AllocError> {
     let mut cluster_size = alloc_default::<u32, Alloc>();
     let mut clusters = alloc_default::<u32, Alloc>();
     let mut pairs = alloc_default::<HistogramPair, Alloc>();
-    let num_clusters = (|| {
+    let num_clusters = (|| -> Result<usize, AllocError> {
         cluster_size = try_alloc_cell::<u32, _>(alloc, in_size)?;
         clusters = try_alloc_cell::<u32, _>(alloc, in_size)?;
         let mut num_clusters: usize = 0usize;
@@ -498,11 +499,11 @@ pub(crate) fn try_cluster_histograms<
                 scratch_space,
             );
         }
-        Some(num_clusters)
+        Ok(num_clusters)
     })();
     <Alloc as Allocator<HistogramPair>>::free_cell(alloc, pairs);
     <Alloc as Allocator<u32>>::free_cell(alloc, cluster_size);
-    if let Some(num_clusters) = num_clusters {
+    if let Ok(num_clusters) = num_clusters {
         BrotliHistogramRemap(
             inp,
             in_size,
@@ -516,7 +517,7 @@ pub(crate) fn try_cluster_histograms<
     <Alloc as Allocator<u32>>::free_cell(alloc, clusters);
     num_clusters?;
     *out_size = try_histogram_reindex(alloc, out, histogram_symbols, in_size)?;
-    Some(())
+    Ok(())
 }
 
 /////////// DONE //////////////////////////

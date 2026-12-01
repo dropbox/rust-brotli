@@ -1,4 +1,4 @@
-use crate::memory::{Allocator, SliceWrapper, SliceWrapperMut};
+use crate::memory::{AllocError, Allocator, SliceWrapper, SliceWrapperMut};
 #[cfg(feature = "std")]
 use core::any;
 use core::marker::PhantomData;
@@ -314,7 +314,7 @@ where
 {
     let input = if let InternalSendAlloc::A(ref mut alloc, ref _extra) = alloc_per_thread[0].0 {
         try_copy_slice(alloc, input_slice)
-            .ok_or(BrotliEncoderThreadError::InsufficientOutputSpace)?
+            .map_err(|_| BrotliEncoderThreadError::InsufficientOutputSpace)?
     } else {
         alloc_default::<u8, Alloc>()
     };
@@ -349,8 +349,8 @@ where
     let mut range = get_range(thread_index, num_threads, input_and_params.0.len());
     let out_capacity = BrotliEncoderMaxCompressedSize(range.end - range.start);
     let mut mem = match try_alloc_cell::<u8, _>(&mut alloc, out_capacity) {
-        Some(mem) => mem,
-        None => {
+        Ok(mem) => mem,
+        Err(AllocError) => {
             hasher.free(&mut alloc);
             return CompressionThreadResult {
                 compressed: Err(BrotliEncoderThreadError::InsufficientOutputSpace),
@@ -502,7 +502,7 @@ where
                     let (alloc, out_hasher) = alloc_per_thread[thread_index].unwrap_view_mut();
                     *out_hasher = hasher
                         .try_clone_with_alloc(alloc)
-                        .ok_or(BrotliEncoderThreadError::InsufficientOutputSpace)?;
+                        .map_err(|_| BrotliEncoderThreadError::InsufficientOutputSpace)?;
                     thread_spawner.spawn(
                         &mut spawner_and_input,
                         &mut alloc_per_thread[thread_index],
