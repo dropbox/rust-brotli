@@ -377,7 +377,24 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
             || distance_code as u64 - (BROTLI_NUM_DISTANCE_SHORT_CODES - 1) as u64 == cmd_dist)
         {
             if (cmd_dist <= max_distance) {
-                while (*bytes != 0
+                // Like the reference encoder's ExtendLastCommand, stop a
+                // dictionary copy at the end of the dictionary. The match
+                // finder already enforces this for newly created commands.
+                // RFC 9841 permits crossing copies, but reference decoders
+                // reject them. Use absolute positions, not ring indices.
+                let stop_bytes = if let Some(dict_size) = self.custom_dictionary_size {
+                    let copy_start = last_processed_pos - cmd_dist;
+                    let dict_end = dict_size.get() as u64;
+                    if copy_start < dict_end {
+                        let extension_limit = (dict_end - copy_start).saturating_sub(last_copy_len);
+                        u64::from(*bytes).saturating_sub(extension_limit) as u32
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                while (*bytes > stop_bytes
                     && self.ringbuffer_.data_mo.slice()[self.ringbuffer_.buffer_index
                         + (*wrapped_last_processed_pos as usize & mask as usize)]
                         == self.ringbuffer_.data_mo.slice()[self.ringbuffer_.buffer_index
@@ -3263,6 +3280,76 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
 mod test {
     #[cfg(test)]
     use alloc_stdlib::StandardAlloc;
+
+    #[test]
+    fn extend_last_command_respects_custom_dictionary_boundary() {
+        use super::{BrotliEncoderParameter, BrotliEncoderStateStruct, Command};
+        use crate::memory::{SliceWrapper, SliceWrapperMut};
+
+        // (has dictionary, processed position, prior copy length,
+        //  expected copy length, expected unconsumed bytes).
+        // The dictionary, if present, occupies positions 0..8. All copies
+        // have distance 8 and matching bytes available for extension.
+        let cases = [
+            (true, 12u64, 4usize, 8u32, 0u32), // exact fit
+            (true, 14, 6, 8, 2),               // truncate extension at dictionary end
+            (true, 16, 8, 8, 4),               // already at dictionary end
+            (true, 15, 5, 6, 3),               // source starts inside dictionary
+            (true, 16, 6, 6, 4),               // interior source, already at end
+            (true, 24, 8, 12, 0),              // source starts at first output byte
+            (false, 16, 8, 12, 0),             // no dictionary
+        ];
+        for &distance_code in &[
+            0usize,
+            8 + super::BROTLI_NUM_DISTANCE_SHORT_CODES as usize - 1,
+        ] {
+            for &(has_dict, processed, prior_len, expected_len, remaining) in &cases {
+                let mut s = BrotliEncoderStateStruct::new(StandardAlloc::default());
+                assert!(s.set_parameter(BrotliEncoderParameter::BROTLI_PARAM_QUALITY, 5));
+                assert!(s.set_parameter(BrotliEncoderParameter::BROTLI_PARAM_LGWIN, 16));
+                if has_dict {
+                    s.set_custom_dictionary(8, b"abcdefgh");
+                    assert_eq!(s.custom_dictionary_size.map(|n| n.get()), Some(8));
+                }
+                let input = b"abcdefghabcdefghabcdefghabcdefgh";
+                s.copy_input_to_ring_buffer(input.len(), input);
+                s.commands_ = crate::memory::try_alloc_cell::<Command, _>(&mut s.m8, 1).unwrap();
+                s.cmd_alloc_size_ = 1;
+                s.num_commands_ = 1;
+                s.last_processed_pos_ = processed;
+                s.dist_cache_[0] = 8;
+                s.commands_.slice_mut()[0].init(
+                    &s.params.dist,
+                    0,
+                    prior_len,
+                    prior_len,
+                    distance_code,
+                );
+
+                let mut bytes = 4u32;
+                let mut wrapped_pos = processed as u32;
+                s.extend_last_command(&mut bytes, &mut wrapped_pos);
+                let cmd = &s.commands_.slice()[0];
+                assert_eq!(cmd.copy_len(), expected_len);
+                assert_eq!(bytes, remaining);
+                assert_eq!(wrapped_pos, processed as u32 + 4 - remaining);
+                assert_eq!(
+                    cmd.restore_distance_code(&s.params.dist),
+                    distance_code as u32,
+                );
+                let mut expected = Command::default();
+                expected.init(
+                    &s.params.dist,
+                    0,
+                    expected_len as usize,
+                    expected_len as usize,
+                    distance_code,
+                );
+                assert_eq!(cmd.cmd_prefix_, expected.cmd_prefix_);
+                super::BrotliEncoderDestroyInstance(&mut s);
+            }
+        }
+    }
 
     #[test]
     fn test_encoder_compress() {
