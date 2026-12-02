@@ -83,6 +83,9 @@ incremental = false
 # on the MSRV. It has no dependencies and supports Rust 1.31+.
 rustversion = "1.0"
 
+[build-dependencies]
+man = "0.3.0"
+
 [features]
 default = ["std"]
 benchmark = ["brotli-decompressor/benchmark"]
