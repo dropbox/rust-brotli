@@ -7,6 +7,156 @@ use crate::memory::{try_alloc_cell, SliceWrapper};
 use alloc_stdlib::StandardAlloc;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+#[derive(Clone, Copy)]
+enum PanicIn {
+    Caller,
+    Worker,
+    Neither,
+}
+
+struct PanickingSlice {
+    caller: std::thread::ThreadId,
+    panic_in: PanicIn,
+    started_workers: AtomicUsize,
+}
+
+impl PanickingSlice {
+    fn new(panic_in: PanicIn) -> Self {
+        Self {
+            caller: std::thread::current().id(),
+            panic_in,
+            started_workers: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl SliceWrapper<u8> for PanickingSlice {
+    fn len(&self) -> usize {
+        if std::thread::current().id() == self.caller {
+            assert!(!matches!(self.panic_in, PanicIn::Caller), "caller panic");
+        } else {
+            let started = self.started_workers.fetch_add(1, Ordering::SeqCst);
+            if started == 0 && matches!(self.panic_in, PanicIn::Worker) {
+                panic!("worker panic");
+            }
+        }
+        self.slice().len()
+    }
+
+    fn slice(&self) -> &[u8] {
+        b"test input across multiple jobs"
+    }
+}
+
+#[test]
+fn pool_drains_jobs_after_caller_or_worker_panics() {
+    let params = BrotliEncoderParams {
+        quality: 5,
+        favor_cpu_efficiency: false,
+        ..Default::default()
+    };
+    let mut pool = crate::enc::new_work_pool(1);
+    for panic_in in [PanicIn::Caller, PanicIn::Worker, PanicIn::Neither] {
+        let mut input = Owned::new(PanickingSlice::new(panic_in));
+        let mut output = [0; 256];
+        let mut allocators =
+            [0; 3].map(|_| SendAlloc::new(StandardAlloc::default(), UnionHasher::Uninit));
+        let result = CompressMulti(&params, &mut input, &mut output, &mut allocators, &mut pool);
+        match panic_in {
+            PanicIn::Neither => assert!(result.unwrap() > 0),
+            _ => assert!(matches!(
+                result,
+                Err(BrotliEncoderThreadError::ThreadExecError(_))
+            )),
+        }
+        // Recovering the input proves that every job released its reference.
+        assert_eq!(input.view().started_workers.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[test]
+fn dedicated_worker_panic_is_a_join_error() {
+    let params = BrotliEncoderParams {
+        quality: 5,
+        favor_cpu_efficiency: false,
+        ..Default::default()
+    };
+    let mut input = Owned::new(PanickingSlice::new(PanicIn::Worker));
+    let mut output = [0; 256];
+    let mut allocators =
+        [0; 3].map(|_| SendAlloc::new(StandardAlloc::default(), UnionHasher::Uninit));
+    let result =
+        crate::enc::compress_multi_no_threadpool(&params, &mut input, &mut output, &mut allocators);
+    assert!(matches!(
+        result,
+        Err(BrotliEncoderThreadError::ThreadExecError(_))
+    ));
+    assert_eq!(input.view().started_workers.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn dropping_unjoined_pool_job_aborts() {
+    const CHILD: &str = "BROTLI_UNJOINED_WORKER_TEST";
+    if std::env::var_os(CHILD).is_some() {
+        let mut pool = crate::enc::worker_pool::WorkerPool::<(), (), StandardAlloc, ()>::new(1);
+        let mut input = pool.make_spawner(&mut Owned::new(()));
+        let mut work = SendAlloc::new(StandardAlloc::default(), ());
+        pool.spawn(&mut input, &mut work, 0, 1, |_, _, _, _, _| ());
+        std::eprintln!("dropping unjoined worker handle");
+        drop(work);
+        std::process::exit(0);
+    }
+
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(&[
+            "--exact",
+            "enc::threading::test::dropping_unjoined_pool_job_aborts",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(!child.status.success());
+    assert_ne!(child.status.code(), Some(101));
+    #[cfg(unix)]
+    assert!(child.status.code().is_none(), "{:?}", child.status);
+    assert!(std::string::String::from_utf8_lossy(&child.stderr)
+        .contains("dropping unjoined worker handle"));
+}
+
+#[test]
+fn pool_oom_remains_recoverable() {
+    let mut pool = crate::enc::new_work_pool(1);
+    for (favor_cpu_efficiency, failed_worker) in [(false, 0), (false, 1), (true, 1)] {
+        let params = BrotliEncoderParams {
+            quality: 5,
+            favor_cpu_efficiency,
+            ..Default::default()
+        };
+        let mut input = Owned::new(TestSlice(b"test input"));
+        let mut output = [0; 256];
+        let mut allocators = [0, 1].map(|worker| {
+            let fail_at = usize::from(worker == failed_worker);
+            // Exercise both compress_part OOM and the early hasher-setup error.
+            let alloc = if favor_cpu_efficiency {
+                ShortAllocator::new::<u32>(fail_at)
+            } else {
+                ShortAllocator::new::<u8>(fail_at)
+            };
+            SendAlloc::new(alloc, UnionHasher::Uninit)
+        });
+        let result = CompressMulti(&params, &mut input, &mut output, &mut allocators, &mut pool);
+        assert!(matches!(
+            result,
+            Err(BrotliEncoderThreadError::InsufficientOutputSpace)
+        ));
+        assert_eq!(input.view().slice(), b"test input");
+        for allocator in &mut allocators {
+            assert_eq!(allocator.unwrap_view_mut().0.live_allocations, 0);
+        }
+    }
+}
+
 static JOINED_AFTER_JOIN_ERROR: AtomicUsize = AtomicUsize::new(0);
 static JOINED_AFTER_SETUP_ERROR: AtomicUsize = AtomicUsize::new(0);
 static DRAINED_AFTER_STREAM_PHASE: AtomicUsize = AtomicUsize::new(0);

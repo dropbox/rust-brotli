@@ -10,13 +10,13 @@ use std::sync::{Arc, Condvar, Mutex};
 use crate::enc::backward_references::UnionHasher;
 use crate::enc::fixed_queue::{FixedQueue, MAX_THREADS};
 use crate::enc::threading::{
-    BatchSpawnableLite, BrotliEncoderThreadError, CompressMulti, CompressionThreadResult,
-    InternalOwned, InternalSendAlloc, Joinable, Owned, SendAlloc,
+    catch_thread_panic, AbortOnDrop, BatchSpawnableLite, BrotliEncoderThreadError, CompressMulti,
+    CompressionThreadResult, InternalOwned, InternalSendAlloc, Joinable, Owned, SendAlloc,
 };
 use crate::enc::{BrotliAlloc, BrotliEncoderParams};
 
 struct JobReply<T: Send + 'static> {
-    result: T,
+    result: Result<T, BrotliEncoderThreadError>,
     work_id: u64,
 }
 
@@ -112,6 +112,7 @@ impl<
     > WorkerPool<ReturnValue, ExtraInput, Alloc, U>
 {
     fn do_work(queue: Arc<(Mutex<WorkQueue<ReturnValue, ExtraInput, Alloc, U>>, Condvar)>) {
+        let mut abort_on_unwind = AbortOnDrop(true);
         loop {
             let ret;
             {
@@ -137,20 +138,22 @@ impl<
                         continue;
                     };
                 }
-                ret = if let Ok(job_data) = possible_job.data.read() {
-                    JobReply {
-                        result: (possible_job.func)(
-                            possible_job.extra_input,
-                            possible_job.index,
-                            possible_job.thread_size,
-                            &*job_data,
-                            possible_job.alloc,
-                        ),
-                        work_id: possible_job.work_id,
-                    }
-                } else {
-                    break; // poisoned lock
+                let JobRequest {
+                    func,
+                    extra_input,
+                    index,
+                    thread_size,
+                    data,
+                    alloc,
+                    work_id,
+                } = possible_job;
+                let result = match data.read() {
+                    Ok(job_data) => catch_thread_panic(|| {
+                        func(extra_input, index, thread_size, &*job_data, alloc)
+                    }),
+                    Err(_) => Err(BrotliEncoderThreadError::OtherThreadPanic),
                 };
+                ret = JobReply { result, work_id };
             }
             {
                 let (lock, cvar) = &*queue;
@@ -160,6 +163,7 @@ impl<
                 cvar.notify_all();
             }
         }
+        abort_on_unwind.0 = false;
     }
     fn _push_job(&mut self, job: JobRequest<ReturnValue, ExtraInput, Alloc, U>) {
         let (lock, cvar) = &*self.queue.0;
@@ -307,6 +311,8 @@ pub struct WorkerJoinable<
     Alloc: BrotliAlloc + Send + 'static,
     U: Send + 'static + Sync,
 > {
+    // Drop the guard before the queue, and abort unless the reply was retrieved.
+    abort_if_unjoined: AbortOnDrop,
     queue: GuardedQueue<ReturnValue, ExtraInput, Alloc, U>,
     work_id: u64,
 }
@@ -318,7 +324,7 @@ impl<
     > Joinable<ReturnValue, BrotliEncoderThreadError>
     for WorkerJoinable<ReturnValue, ExtraInput, Alloc, U>
 {
-    fn join(self) -> Result<ReturnValue, BrotliEncoderThreadError> {
+    fn join(mut self) -> Result<ReturnValue, BrotliEncoderThreadError> {
         let (lock, cvar) = &*self.queue.0;
         let mut local_queue = lock.lock().unwrap();
         loop {
@@ -331,7 +337,10 @@ impl<
                         false
                     }
                 }) {
-                Some(matched) => return Ok(matched.result),
+                Some(matched) => {
+                    self.abort_if_unjoined.0 = false;
+                    return matched.result;
+                }
                 None => local_queue = cvar.wait(local_queue).unwrap(),
             };
         }
@@ -376,6 +385,12 @@ where
                 let work_id = local_queue.cur_work_id;
                 local_queue.cur_work_id += 1;
                 let (local_alloc, local_extra) = work.replace_with_default();
+                // Arm before publishing the job, not after it can be picked up.
+                let join = WorkerJoinable {
+                    abort_if_unjoined: AbortOnDrop(true),
+                    queue: GuardedQueue(self.queue.0.clone()),
+                    work_id,
+                };
                 local_queue
                     .jobs
                     .push(JobRequest {
@@ -388,10 +403,7 @@ where
                         work_id,
                     })
                     .unwrap();
-                *work = SendAlloc(InternalSendAlloc::Join(WorkerJoinable {
-                    queue: GuardedQueue(self.queue.0.clone()),
-                    work_id,
-                }));
+                *work = SendAlloc(InternalSendAlloc::Join(join));
                 cvar.notify_all();
                 break;
             } else {

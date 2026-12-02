@@ -17,7 +17,7 @@ use crate::enc::threading::{
 use crate::enc::{BrotliAlloc, BrotliEncoderParams};
 
 pub struct MultiThreadedJoinable<T: Send + 'static, U: Send + 'static>(
-    Option<JoinHandle<T>>,
+    Option<std::io::Result<JoinHandle<T>>>,
     PhantomData<U>,
 );
 
@@ -25,16 +25,18 @@ impl<T: Send + 'static, U: Send + 'static + AnyBoxConstructor> Joinable<T, U>
     for MultiThreadedJoinable<T, U>
 {
     fn join(mut self) -> Result<T, U> {
-        match self.0.take().unwrap().join() {
-            Ok(t) => Ok(t),
-            Err(e) => Err(<U as AnyBoxConstructor>::new(e)),
-        }
+        let handle = self
+            .0
+            .take()
+            .unwrap()
+            .map_err(|error| U::new(std::boxed::Box::new(error)))?;
+        handle.join().map_err(U::new)
     }
 }
 
 impl<T: Send + 'static, U: Send + 'static> Drop for MultiThreadedJoinable<T, U> {
     fn drop(&mut self) {
-        if let Some(join_handle) = self.0.take() {
+        if let Some(Ok(join_handle)) = self.0.take() {
             let _ = join_handle.join();
         }
     }
@@ -73,17 +75,16 @@ fn spawn_work<
     locked_input: std::sync::Arc<RwLock<U>>,
     alloc: Alloc,
     f: F,
-) -> std::thread::JoinHandle<ReturnValue>
+) -> std::io::Result<JoinHandle<ReturnValue>>
 where
     <Alloc as Allocator<u8>>::AllocatedMemory: Send + 'static,
 {
-    std::thread::spawn(move || {
-        let t: ReturnValue = locked_input
+    std::thread::Builder::new().spawn(move || {
+        locked_input
             .view(move |guard: &U| -> ReturnValue {
                 f(extra_input, index, num_threads, guard, alloc)
             })
-            .unwrap();
-        t
+            .unwrap()
     })
 }
 
@@ -112,6 +113,7 @@ where
         f: F,
     ) {
         let (alloc, extra_input) = work.replace_with_default();
+        // A failed spawn is a join error, so the batch still drains other workers.
         let ret = spawn_work(extra_input, index, num_threads, input.clone(), alloc, f);
         *work = SendAlloc(InternalSendAlloc::Join(MultiThreadedJoinable(
             Some(ret),
