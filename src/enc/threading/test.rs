@@ -75,6 +75,39 @@ fn pool_drains_jobs_after_caller_or_worker_panics() {
 }
 
 #[test]
+fn pool_survives_reusing_slots_after_worker_panic() {
+    let params = BrotliEncoderParams {
+        quality: 5,
+        favor_cpu_efficiency: false,
+        ..Default::default()
+    };
+    let mut pool = crate::enc::new_work_pool(1);
+    let mut allocators =
+        [0; 3].map(|_| SendAlloc::new(StandardAlloc::default(), UnionHasher::Uninit));
+    // The panicking job consumes its allocator, so the second call reuses a dead
+    // slot. That must fail on its own without poisoning the shared queue.
+    for panic_in in [PanicIn::Worker, PanicIn::Neither] {
+        let mut input = Owned::new(PanickingSlice::new(panic_in));
+        let mut output = [0; 256];
+        let result = CompressMulti(&params, &mut input, &mut output, &mut allocators, &mut pool);
+        assert!(matches!(
+            result,
+            Err(BrotliEncoderThreadError::ThreadExecError(_))
+        ));
+        input.view();
+    }
+    for slot in &mut allocators {
+        if !matches!(slot.0, InternalSendAlloc::A(..)) {
+            *slot = SendAlloc::new(StandardAlloc::default(), UnionHasher::Uninit);
+        }
+    }
+    let mut input = Owned::new(PanickingSlice::new(PanicIn::Neither));
+    let mut output = [0; 256];
+    let result = CompressMulti(&params, &mut input, &mut output, &mut allocators, &mut pool);
+    assert!(result.unwrap() > 0);
+}
+
+#[test]
 fn dedicated_worker_panic_is_a_join_error() {
     let params = BrotliEncoderParams {
         quality: 5,

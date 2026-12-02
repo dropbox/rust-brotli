@@ -376,6 +376,9 @@ where
         f: fn(ExtraInput, usize, usize, &U, Alloc) -> ReturnValue,
     ) {
         assert!(num_threads <= MAX_THREADS);
+        // Take the slot before locking, so a slot in the wrong state panics
+        // without poisoning the queue that every later batch shares.
+        let (local_alloc, local_extra) = work.replace_with_default();
         let (lock, cvar) = &*self.queue.0;
         let mut local_queue = lock.lock().unwrap();
         loop {
@@ -384,7 +387,6 @@ where
             {
                 let work_id = local_queue.cur_work_id;
                 local_queue.cur_work_id += 1;
-                let (local_alloc, local_extra) = work.replace_with_default();
                 // Arm before publishing the job, not after it can be picked up.
                 let join = WorkerJoinable {
                     abort_if_unjoined: AbortOnDrop(true),
