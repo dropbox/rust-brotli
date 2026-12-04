@@ -3,6 +3,16 @@
 [![crates.io](https://img.shields.io/crates/v/brotli.svg)](https://crates.io/crates/brotli)
 [![Build Status](https://travis-ci.org/dropbox/rust-brotli.svg?branch=master)](https://travis-ci.org/dropbox/rust-brotli)
 
+# What's new in 9.1.5
+
+* Fixed undefined behavior when C callers pass unrecognized enum values to the
+  encoder. The C entry points check modes, streaming operations, and parameter
+  selectors before converting them to Rust enums. BrotliEncoderCompress
+  falls back to generic mode for unknown modes. The streaming functions return
+  false for unknown operations, and BrotliEncoderSetParameter returns false
+  for unknown selectors. BrotliEncoderCompressMulti and
+  BrotliEncoderCompressWorkPool also check parameter keys supplied by callers.
+
 # What's new in 9.1.4
 
 * When an allocator reports that it couldn't provide enough memory, the

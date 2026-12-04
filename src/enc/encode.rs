@@ -3268,7 +3268,7 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
     }
 }
 
-const BROTLI_ENCODER_VERSION: u32 = 0x0900_1004;
+const BROTLI_ENCODER_VERSION: u32 = 0x0900_1005;
 
 // Older compilers, including the 1.59 MSRV, miss the use in the `const _` check below.
 #[allow(dead_code)]
