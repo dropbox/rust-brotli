@@ -2417,6 +2417,21 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
         if delta > self.input_block_size() as u64 {
             return false;
         }
+        if delta == 0
+            && is_last
+            && self.ringbuffer_.data_mo.slice().is_empty()
+            && !self.params.magic_number
+            && !self.params.appendable
+            && !self.params.byte_align
+        {
+            self.last_bytes_ |= 3u16 << self.last_bytes_bits_;
+            self.last_bytes_bits_ += 2;
+            self.tiny_buf_[0] = self.last_bytes_ as u8;
+            self.tiny_buf_[1] = (self.last_bytes_ >> 8) as u8;
+            self.next_out_ = NextOut::TinyBuf(0);
+            *out_size = (usize::from(self.last_bytes_bits_) + 7) >> 3;
+            return true;
+        }
         let mut storage_ix: usize = usize::from(self.last_bytes_bits_);
         {
             let meta_size = max(
@@ -3336,7 +3351,11 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
         metablock_callback: &mut MetablockCallback,
     ) -> bool {
         let ret = self.encode_data(is_last != 0, force_flush != 0, out_size, metablock_callback);
-        *output = self.storage_.slice_mut();
+        *output = if ret && *out_size != 0 {
+            GetNextOut!(*self)
+        } else {
+            self.storage_.slice_mut()
+        };
         ret
     }
 }
@@ -3505,5 +3524,29 @@ mod test {
             }
             _ => panic!("quality 11 uses H10"),
         }
+    }
+
+    #[test]
+    fn test_empty_stream_does_not_set_up_the_hasher() {
+        let mut s = super::BrotliEncoderStateStruct::new(StandardAlloc::default());
+        s.set_parameter(super::BrotliEncoderParameter::BROTLI_PARAM_QUALITY, 9);
+        let mut output = [0u8; 16];
+        let (mut available_in, mut in_offset) = (0, 0);
+        let (mut available_out, mut out_offset) = (output.len(), 0);
+        let mut total_out = None;
+        assert!(s.compress_stream(
+            super::BrotliEncoderOperation::BROTLI_OPERATION_FINISH,
+            &mut available_in,
+            &[],
+            &mut in_offset,
+            &mut available_out,
+            &mut output[..],
+            &mut out_offset,
+            &mut total_out,
+            &mut |_, _, _, _| (),
+        ));
+        assert!(s.is_finished());
+        assert_eq!(&output[..out_offset], &[0x3b]);
+        assert!(matches!(s.hasher_, super::UnionHasher::Uninit));
     }
 }
