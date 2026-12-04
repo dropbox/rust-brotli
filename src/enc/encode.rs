@@ -3118,7 +3118,11 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
         metablock_callback: &mut MetablockCallback,
     ) -> bool {
         let ret = self.encode_data(is_last != 0, force_flush != 0, out_size, metablock_callback);
-        *output = self.storage_.slice_mut();
+        *output = if ret && *out_size != 0 {
+            GetNextOut!(*self)
+        } else {
+            self.storage_.slice_mut()
+        };
         ret
     }
 }
