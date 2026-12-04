@@ -251,15 +251,18 @@ unsafe extern "C" fn CBrotliEncoderCompress(
         // `BrotliEncoderMode` from it, so an out-of-range value cannot become an
         // invalid enum discriminant. Unknown modes fall back to generic, as the
         // parameter setter already does.
+        use self::BrotliEncoderMode::*;
         use enc::backward_references::BrotliEncoderMode as InternalMode;
         let translated_mode = match mode {
-            0 => InternalMode::BROTLI_MODE_GENERIC,
-            1 => InternalMode::BROTLI_MODE_TEXT,
-            2 => InternalMode::BROTLI_MODE_FONT,
-            3 => InternalMode::BROTLI_FORCE_LSB_PRIOR,
-            4 => InternalMode::BROTLI_FORCE_MSB_PRIOR,
-            5 => InternalMode::BROTLI_FORCE_UTF8_PRIOR,
-            6 => InternalMode::BROTLI_FORCE_SIGNED_PRIOR,
+            x if x == BROTLI_MODE_GENERIC as u32 => InternalMode::BROTLI_MODE_GENERIC,
+            x if x == BROTLI_MODE_TEXT as u32 => InternalMode::BROTLI_MODE_TEXT,
+            x if x == BROTLI_MODE_FONT as u32 => InternalMode::BROTLI_MODE_FONT,
+            x if x == BROTLI_MODE_FORCE_LSB_PRIOR as u32 => InternalMode::BROTLI_FORCE_LSB_PRIOR,
+            x if x == BROTLI_MODE_FORCE_MSB_PRIOR as u32 => InternalMode::BROTLI_FORCE_MSB_PRIOR,
+            x if x == BROTLI_MODE_FORCE_UTF8_PRIOR as u32 => InternalMode::BROTLI_FORCE_UTF8_PRIOR,
+            x if x == BROTLI_MODE_FORCE_SIGNED_PRIOR as u32 => {
+                InternalMode::BROTLI_FORCE_SIGNED_PRIOR
+            }
             _ => InternalMode::BROTLI_MODE_GENERIC,
         };
         let mut m8 =
