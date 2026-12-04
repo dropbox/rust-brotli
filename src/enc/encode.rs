@@ -2255,21 +2255,18 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
             return false;
         }
         if delta == 0
+            && is_last
             && self.ringbuffer_.data_mo.slice().is_empty()
             && !self.params.magic_number
             && !self.params.appendable
             && !self.params.byte_align
         {
-            if is_last {
-                self.last_bytes_ |= 3u16 << self.last_bytes_bits_;
-                self.last_bytes_bits_ += 2;
-                self.tiny_buf_[0] = self.last_bytes_ as u8;
-                self.tiny_buf_[1] = (self.last_bytes_ >> 8) as u8;
-                self.next_out_ = NextOut::TinyBuf(0);
-                *out_size = (usize::from(self.last_bytes_bits_) + 7) >> 3;
-            } else {
-                *out_size = 0;
-            }
+            self.last_bytes_ |= 3u16 << self.last_bytes_bits_;
+            self.last_bytes_bits_ += 2;
+            self.tiny_buf_[0] = self.last_bytes_ as u8;
+            self.tiny_buf_[1] = (self.last_bytes_ >> 8) as u8;
+            self.next_out_ = NextOut::TinyBuf(0);
+            *out_size = (usize::from(self.last_bytes_bits_) + 7) >> 3;
             return true;
         }
         let mut storage_ix: usize = usize::from(self.last_bytes_bits_);
