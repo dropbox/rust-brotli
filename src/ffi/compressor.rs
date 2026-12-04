@@ -390,7 +390,8 @@ unsafe extern "C" fn CBrotliEncoderCompressStream(
             } else {
                 (&mut [], false)
             };
-            let mut to = Some(if total_out.is_null() { 0 } else { *total_out });
+            let total_out_before = (*state_ptr).compressor.total_out_;
+            let mut to = Some(0);
             result = (*state_ptr).compressor.compress_stream(
                 translated_op,
                 &mut *available_in,
@@ -402,7 +403,7 @@ unsafe extern "C" fn CBrotliEncoderCompressStream(
                 &mut to,
                 &mut |_a, _b, _c, _d| (),
             );
-            if !total_out.is_null() {
+            if !total_out.is_null() && (*state_ptr).compressor.total_out_ != total_out_before {
                 *total_out = to.unwrap_or(0);
             }
             if input_any {
