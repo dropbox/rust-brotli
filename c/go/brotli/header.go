@@ -5,6 +5,14 @@ import (
 	"errors"
 )
 
+// The payload of a magic number header is three magic bytes, a version byte and
+// the base-128 size. BrotliWriteMetadataMetaBlock always writes at least one
+// size byte, and never more than the ten a uint64 can need.
+const (
+	minRawHeaderBytes = 3 + 1 + 1
+	maxRawHeaderBytes = 3 + 1 + 10
+)
+
 func BrotliParseHeader(data []byte) (returnedVersion byte, returnedSize uint64, err error) {
 	if len(data) < 4 {
 		return 0, 0, errors.New("Insufficient data provided in string: " + hex.EncodeToString(data))
@@ -43,6 +51,9 @@ func BrotliParseHeader(data []byte) (returnedVersion byte, returnedSize uint64, 
 	bits += 2
 	num_raw_header_bytes := 1 + (hdr & 0xff)
 	bits += 8
+	if num_raw_header_bytes < minRawHeaderBytes || num_raw_header_bytes > maxRawHeaderBytes {
+		return 0, 0, errors.New("Header length byte does not describe a magic number header: " + hex.EncodeToString(data[:4]))
+	}
 	byte_offset := ((uint64(bits) + 7) / 8)
 	if uint64(len(data)) < byte_offset+num_raw_header_bytes {
 		return 0, 0, errors.New("Insufficient data to accomodate number of raw header bytes " + hex.EncodeToString(data))
@@ -54,7 +65,12 @@ func BrotliParseHeader(data []byte) (returnedVersion byte, returnedSize uint64, 
 	size_le := data[byte_offset+4 : byte_offset+num_raw_header_bytes]
 	total_size := uint64(0)
 	for index := uint(0); index < uint(len(size_le)); index += 1 {
-		total_size += uint64(size_le[index]&0x7f) << (7 * index)
+		shift := 7 * index
+		chunk := uint64(size_le[index]&0x7f) << shift
+		if chunk>>shift != uint64(size_le[index]&0x7f) {
+			return 0, 0, errors.New("Header size does not fit in 64 bits: " + hex.EncodeToString(size_le))
+		}
+		total_size += chunk
 		if 0 == (size_le[index] & 0x80) {
 			break
 		}
