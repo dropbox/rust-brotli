@@ -61,6 +61,10 @@ required-features = ["std"]
 name = "stream_offset"
 required-features = ["std"]
 
+[[test]]
+name = "compound_dictionary"
+required-features = ["std"]
+
 [profile.release]
 lto = true
 incremental = false

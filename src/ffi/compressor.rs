@@ -159,6 +159,169 @@ pub unsafe extern "C" fn BrotliEncoderDestroyInstance(state_ptr: *mut BrotliEnco
         free_compressor_no_custom_alloc(state_ptr);
     }
 }
+#[repr(C)]
+pub struct BrotliEncoderPreparedDictionary {
+    custom_allocator: CAllocator,
+    alloc: BrotliSubclassableAllocator,
+    dict: ::enc::compound_dictionary::PreparedDictionary<BrotliSubclassableAllocator>,
+}
+
+#[cfg(not(feature = "std"))]
+fn brotli_new_prepared_dict_without_custom_alloc(
+    _to_box: BrotliEncoderPreparedDictionary,
+) -> *mut BrotliEncoderPreparedDictionary {
+    panic!("Must supply allocators if calling brotli when compiled without features=std");
+}
+
+#[cfg(feature = "std")]
+fn brotli_new_prepared_dict_without_custom_alloc(
+    to_box: BrotliEncoderPreparedDictionary,
+) -> *mut BrotliEncoderPreparedDictionary {
+    alloc_util::Box::<BrotliEncoderPreparedDictionary>::into_raw(alloc_util::Box::new(to_box))
+}
+
+#[cfg(feature = "std")]
+unsafe fn free_prepared_dict_no_custom_alloc(ptr: *mut BrotliEncoderPreparedDictionary) {
+    let _dict = alloc_util::Box::from_raw(ptr);
+}
+
+#[cfg(not(feature = "std"))]
+unsafe fn free_prepared_dict_no_custom_alloc(_ptr: *mut BrotliEncoderPreparedDictionary) {
+    unreachable!();
+}
+
+#[cfg(all(feature = "std", not(feature = "pass-through-ffi-panics")))]
+fn catch_panic_pdict<
+    F: FnOnce() -> *mut BrotliEncoderPreparedDictionary + std::panic::UnwindSafe,
+>(
+    f: F,
+) -> std::thread::Result<*mut BrotliEncoderPreparedDictionary> {
+    std::panic::catch_unwind(f)
+}
+
+#[cfg(any(not(feature = "std"), feature = "pass-through-ffi-panics"))]
+fn catch_panic_pdict<F: FnOnce() -> *mut BrotliEncoderPreparedDictionary>(
+    f: F,
+) -> Result<*mut BrotliEncoderPreparedDictionary, ()> {
+    Ok(f())
+}
+
+/// Prepares a raw shared dictionary for the encoder.
+///
+/// The returned handle is immutable and may be attached to multiple
+/// `BrotliEncoderState` instances via `BrotliEncoderAttachPreparedDictionary`.
+/// The handle must remain alive until every encoder it was attached to has been
+/// destroyed.
+#[no_mangle]
+pub unsafe extern "C" fn BrotliEncoderPrepareDictionary(
+    dict_type: u32,
+    data_size: usize,
+    data: *const u8,
+    _quality: i32,
+    alloc_func: brotli_alloc_func,
+    free_func: brotli_free_func,
+    opaque: *mut c_void,
+) -> *mut BrotliEncoderPreparedDictionary {
+    // Only BROTLI_SHARED_DICTIONARY_RAW (= 0) is supported.
+    if dict_type != 0 || alloc_func.is_some() != free_func.is_some() {
+        return core::ptr::null_mut();
+    }
+    #[cfg(not(feature = "std"))]
+    if alloc_func.is_none() {
+        return core::ptr::null_mut();
+    }
+    if data_size > ::enc::compound_dictionary::MAX_PREPARED_DICTIONARY_SIZE {
+        return core::ptr::null_mut();
+    }
+    if data_size != 0 && data.is_null() {
+        return core::ptr::null_mut();
+    }
+    catch_panic_pdict(|| {
+        let source = if data_size == 0 {
+            &[][..]
+        } else {
+            core::slice::from_raw_parts(data, data_size)
+        };
+        let allocators = CAllocator {
+            alloc_func,
+            free_func,
+            opaque,
+        };
+        let mut alloc =
+            BrotliSubclassableAllocator::new(SubclassableAllocator::new(allocators.clone()));
+        let mut dict =
+            match ::enc::compound_dictionary::PreparedDictionary::try_new(&mut alloc, source) {
+                Ok(dict) => dict,
+                Err(_) => return core::ptr::null_mut(),
+            };
+        if let Some(alloc_fn) = alloc_func {
+            let ptr = alloc_fn(
+                allocators.opaque,
+                core::mem::size_of::<BrotliEncoderPreparedDictionary>(),
+            );
+            if ptr.is_null() {
+                dict.free(&mut alloc);
+                return core::ptr::null_mut();
+            }
+            let out_ptr = ptr as *mut BrotliEncoderPreparedDictionary;
+            core::ptr::write(
+                out_ptr,
+                BrotliEncoderPreparedDictionary {
+                    custom_allocator: allocators,
+                    alloc,
+                    dict,
+                },
+            );
+            out_ptr
+        } else {
+            brotli_new_prepared_dict_without_custom_alloc(BrotliEncoderPreparedDictionary {
+                custom_allocator: allocators,
+                alloc,
+                dict,
+            })
+        }
+    })
+    .unwrap_or_else(|err| {
+        error_print(err);
+        core::ptr::null_mut()
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn BrotliEncoderDestroyPreparedDictionary(
+    dict_ptr: *mut BrotliEncoderPreparedDictionary,
+) {
+    if dict_ptr.is_null() {
+        return;
+    }
+    (*dict_ptr).dict.free(&mut (*dict_ptr).alloc);
+    if let Some(free_fn) = (*dict_ptr).custom_allocator.free_func {
+        let opaque = (*dict_ptr).custom_allocator.opaque;
+        let _to_free = core::ptr::read(dict_ptr);
+        free_fn(opaque, dict_ptr as *mut c_void);
+    } else {
+        free_prepared_dict_no_custom_alloc(dict_ptr);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn BrotliEncoderAttachPreparedDictionary(
+    state_ptr: *mut BrotliEncoderState,
+    dict_ptr: *const BrotliEncoderPreparedDictionary,
+) -> i32 {
+    if state_ptr.is_null() || dict_ptr.is_null() {
+        return 0;
+    }
+    if (*state_ptr)
+        .compressor
+        .attach_prepared_dictionary_borrowed(&(*dict_ptr).dict)
+    {
+        1
+    } else {
+        0
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn BrotliEncoderIsFinished(state_ptr: *mut BrotliEncoderState) -> i32 {
     if (*state_ptr).compressor.is_finished() {
@@ -704,6 +867,103 @@ mod test {
             );
             assert_eq!(total_out, written);
             BrotliEncoderDestroyInstance(state);
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn test_prepare_and_attach_prepared_dictionary_ffi() {
+        let dict = b"shared-dictionary-payload-for-ffi-roundtrip-testing";
+        let input = b"prefix shared-dictionary-payload-for-ffi-roundtrip-testing suffix";
+        unsafe {
+            // Reject unsupported type, unpaired allocators, and null data with nonzero size.
+            assert!(BrotliEncoderPrepareDictionary(
+                1,
+                dict.len(),
+                dict.as_ptr(),
+                6,
+                None,
+                None,
+                core::ptr::null_mut(),
+            )
+            .is_null());
+            assert!(BrotliEncoderPrepareDictionary(
+                0,
+                dict.len(),
+                dict.as_ptr(),
+                6,
+                Some(failing_alloc),
+                None,
+                core::ptr::null_mut(),
+            )
+            .is_null());
+            assert!(BrotliEncoderPrepareDictionary(
+                0,
+                dict.len(),
+                core::ptr::null(),
+                6,
+                None,
+                None,
+                core::ptr::null_mut(),
+            )
+            .is_null());
+
+            let prepared = BrotliEncoderPrepareDictionary(
+                0,
+                dict.len(),
+                dict.as_ptr(),
+                6,
+                None,
+                None,
+                core::ptr::null_mut(),
+            );
+            assert!(!prepared.is_null());
+
+            let state = BrotliEncoderCreateInstance(None, None, core::ptr::null_mut());
+            assert!(!state.is_null());
+            assert_eq!(CBrotliEncoderSetParameter(state, 1, 6), 1);
+            assert_eq!(BrotliEncoderAttachPreparedDictionary(state, prepared), 1);
+            assert_eq!(
+                BrotliEncoderAttachPreparedDictionary(core::ptr::null_mut(), prepared),
+                0
+            );
+            assert_eq!(
+                BrotliEncoderAttachPreparedDictionary(state, core::ptr::null()),
+                0
+            );
+
+            let mut output = [0u8; 256];
+            let (mut available_in, mut next_in) = (input.len(), input.as_ptr());
+            let (mut available_out, mut next_out) = (output.len(), output.as_mut_ptr());
+            let mut total_out = 0usize;
+            assert_eq!(
+                BrotliEncoderCompressStream(
+                    state,
+                    BrotliEncoderOperation::BROTLI_OPERATION_FINISH,
+                    &mut available_in,
+                    &mut next_in,
+                    &mut available_out,
+                    &mut next_out,
+                    &mut total_out,
+                ),
+                1
+            );
+            assert_eq!(BrotliEncoderIsFinished(state), 1);
+            assert!(total_out > 0);
+
+            let mut dec_dict = crate::CheckedAllocator(alloc_stdlib::StandardAlloc::default())
+                .try_alloc_cell::<u8>(dict.len())
+                .unwrap();
+            crate::SliceWrapperMut::slice_mut(&mut dec_dict).copy_from_slice(dict);
+            let mut dec = crate::Decompressor::new(&output[..total_out], 4096);
+            assert!(dec.attach_dictionary(dec_dict));
+            let mut decoded = std::vec::Vec::new();
+            std::io::Read::read_to_end(&mut dec, &mut decoded).unwrap();
+            assert_eq!(&decoded[..], &input[..]);
+
+            BrotliEncoderDestroyInstance(state);
+            BrotliEncoderDestroyPreparedDictionary(prepared);
+            BrotliEncoderDestroyPreparedDictionary(core::ptr::null_mut());
         }
     }
 }

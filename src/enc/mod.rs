@@ -9,6 +9,7 @@ pub mod cluster;
 pub mod combined_alloc;
 pub mod command;
 mod compat;
+pub mod compound_dictionary;
 pub mod compress_fragment;
 pub mod compress_fragment_two_pass;
 pub mod constants;
@@ -62,6 +63,9 @@ pub use self::backward_references::{
     hash_to_binary_tree, hq as backward_references_hq, BrotliEncoderParams, UnionHasher,
 };
 pub use self::combined_alloc::{BrotliAlloc, CombiningAllocator};
+pub use self::compound_dictionary::PreparedDictionary;
+#[cfg(feature = "std")]
+pub use self::compound_dictionary::StandardPreparedDictionary;
 use self::encode::{BrotliEncoderDestroyInstance, BrotliEncoderOperation};
 pub use self::encode::{
     BrotliEncoderInitParams, BrotliEncoderMaxCompressedSize, BrotliEncoderMaxCompressedSizeMulti,

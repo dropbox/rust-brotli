@@ -244,6 +244,7 @@ fn process_command_queue<'a, CmdProcessor: interface::CommandProcessor<'a>>(
     mut recoder_state: RecoderState,
     block_type: &MetaBlockSplitRefs,
     params: &BrotliEncoderParams,
+    compound_dict_size: usize,
     context_type: Option<ContextType>,
 ) -> RecoderState {
     let mut input_iter = input;
@@ -293,7 +294,8 @@ fn process_command_queue<'a, CmdProcessor: interface::CommandProcessor<'a>>(
                 .num_bytes_encoded
                 .saturating_add(params.stream_offset),
             window_size_from_lgwin(params.lgwin),
-        );
+        )
+        .saturating_add(compound_dict_size);
         assert!(inserts.len() <= mb_len);
         if inserts.len() != 0 {
             let mut tmp_inserts = inserts;
@@ -447,6 +449,7 @@ fn LogMetaBlock<'a, Alloc: BrotliAlloc, Cb>(
     recoder_state: &mut RecoderState,
     block_type: MetaBlockSplitRefs,
     params: &BrotliEncoderParams,
+    compound_dict_size: usize,
     context_type: Option<ContextType>,
     callback: &mut Cb,
 ) -> Result<(), AllocError>
@@ -556,6 +559,7 @@ where
                 *recoder_state,
                 &block_type,
                 params,
+                compound_dict_size,
                 context_type,
             );
             if stride_selector.allocation_failed() {
@@ -599,6 +603,7 @@ where
             *recoder_state,
             &block_type,
             params,
+            compound_dict_size,
             context_type,
         );
         {
@@ -657,6 +662,7 @@ where
             *recoder_state,
             &block_type,
             params,
+            compound_dict_size,
             context_type,
         );
         prior_selector.choose_bitmask();
@@ -684,6 +690,7 @@ where
         *recoder_state,
         &block_type,
         params,
+        compound_dict_size,
         context_type,
     );
     // An overfull queue means a command buffer could not grow.
@@ -2125,6 +2132,7 @@ pub(crate) fn try_store_meta_block<Alloc: BrotliAlloc, Cb>(
     mut prev_byte2: u8,
     is_last: bool,
     params: &BrotliEncoderParams,
+    compound_dict_size: usize,
     literal_context_mode: ContextType,
     distance_cache: &[i32; kNumDistanceCacheEntries],
     commands: &[Command],
@@ -2154,6 +2162,7 @@ where
             recoder_state,
             block_split_reference(mb),
             params,
+            compound_dict_size,
             Some(literal_context_mode),
             callback,
         )?;
@@ -2441,6 +2450,7 @@ pub(crate) fn store_meta_block_trivial<Alloc: BrotliAlloc, Cb>(
     mask: usize,
     is_last: bool,
     params: &BrotliEncoderParams,
+    compound_dict_size: usize,
     distance_cache: &[i32; kNumDistanceCacheEntries],
     commands: &[Command],
     n_commands: usize,
@@ -2468,6 +2478,7 @@ where
             recoder_state,
             block_split_nop(),
             params,
+            compound_dict_size,
             Some(ContextType::CONTEXT_LSB6),
             f,
         )?;
@@ -2672,6 +2683,7 @@ pub(crate) fn try_store_meta_block_fast<Cb, Alloc: BrotliAlloc>(
     mask: usize,
     is_last: bool,
     params: &BrotliEncoderParams,
+    compound_dict_size: usize,
     dist_cache: &[i32; kNumDistanceCacheEntries],
     commands: &[Command],
     n_commands: usize,
@@ -2699,6 +2711,7 @@ where
             recoder_state,
             block_split_nop(),
             params,
+            compound_dict_size,
             Some(ContextType::CONTEXT_LSB6),
             cb,
         )?;
@@ -2914,6 +2927,7 @@ where
             recoder_state,
             block_split_nop(),
             params,
+            0,
             None,
             cb,
         )?;

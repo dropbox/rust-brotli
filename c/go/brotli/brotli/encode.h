@@ -13,6 +13,7 @@
 #define BROTLI_ENC_ENCODE_H_
 
 #include "port.h"
+#include "shared_dictionary.h"
 #include "types.h"
 
 #if defined(__cplusplus) || defined(c_plusplus)
@@ -295,6 +296,36 @@ BROTLI_ENC_API BrotliEncoderState* BrotliEncoderCreateInstance(
  * @param state decoder instance to be cleaned up and deallocated
  */
 BROTLI_ENC_API void BrotliEncoderDestroyInstance(BrotliEncoderState* state);
+
+typedef struct BrotliEncoderPreparedDictionaryStruct
+    BrotliEncoderPreparedDictionary;
+
+/**
+ * Prepares a raw shared dictionary for the encoder.
+ *
+ * The returned handle may be attached to multiple encoder instances and must
+ * remain alive until all attached encoder instances are destroyed.
+ */
+BROTLI_ENC_API BrotliEncoderPreparedDictionary* BrotliEncoderPrepareDictionary(
+    BrotliSharedDictionaryType type, size_t data_size,
+    const uint8_t data[BROTLI_ARRAY_PARAM(data_size)], int quality,
+    brotli_alloc_func alloc_func, brotli_free_func free_func, void* opaque);
+
+/**
+ * Destroys a prepared dictionary previously created by
+ * ::BrotliEncoderPrepareDictionary. Must not be called while any attached
+ * ::BrotliEncoderState is still alive.
+ */
+BROTLI_ENC_API void BrotliEncoderDestroyPreparedDictionary(
+    BrotliEncoderPreparedDictionary* dictionary);
+
+/**
+ * Attaches a prepared dictionary to the encoder before compression starts.
+ * Ownership is not transferred; @p dictionary must outlive @p state.
+ */
+BROTLI_ENC_API BROTLI_BOOL BrotliEncoderAttachPreparedDictionary(
+    BrotliEncoderState* state,
+    const BrotliEncoderPreparedDictionary* dictionary);
 
 /**
  * Calculates the output size bound for the given @p input_size.
