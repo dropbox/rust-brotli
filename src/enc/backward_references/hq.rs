@@ -111,6 +111,7 @@ pub fn BrotliZopfliCreateCommands(
         Union1::next(off) => off,
         _ => 0,
     };
+    let stream_offset: usize = params.stream_offset;
     let mut i: usize;
     let gap: usize = 0usize;
     i = 0usize;
@@ -131,8 +132,11 @@ pub fn BrotliZopfliCreateCommands(
             {
                 let distance: usize = next.copy_distance() as usize;
                 let len_code: usize = next.length_code() as usize;
-                let max_distance: usize = min(block_start.wrapping_add(pos), max_backward_limit);
-                let is_dictionary = distance > max_distance.wrapping_add(gap);
+                let dictionary_start: usize = min(
+                    block_start.wrapping_add(pos).wrapping_add(stream_offset),
+                    max_backward_limit,
+                );
+                let is_dictionary = distance > dictionary_start.wrapping_add(gap);
                 let dist_code: usize = next.distance_code() as usize;
                 commands[i].init(
                     &params.dist,
@@ -679,16 +683,18 @@ fn UpdateNodes<AllocF: Allocator<floatX>>(
     queue: &mut StartPosQueue,
     nodes: &mut [ZopfliNode],
 ) -> usize {
+    let stream_offset: usize = params.stream_offset;
     let cur_ix: usize = block_start.wrapping_add(pos);
     let cur_ix_masked: usize = cur_ix & ringbuffer_mask;
     let max_distance: usize = min(cur_ix, max_backward_limit);
+    let dictionary_start: usize = min(cur_ix.wrapping_add(stream_offset), max_backward_limit);
     let max_len: usize = num_bytes.wrapping_sub(pos);
     let max_zopfli_len: usize = MaxZopfliLen(params);
     let min_len: usize;
     let mut result: usize = 0usize;
     let gap: usize = 0usize;
     EvaluateNode(
-        block_start,
+        block_start.wrapping_add(stream_offset),
         pos,
         max_backward_limit,
         gap,
@@ -742,7 +748,7 @@ fn UpdateNodes<AllocF: Allocator<floatX>>(
             if cur_ix_masked.wrapping_add(best_len) > ringbuffer_mask {
                 break;
             }
-            if backward > max_distance.wrapping_add(gap) {
+            if backward > dictionary_start.wrapping_add(gap) {
                 continue;
             }
             if backward > max_distance {
@@ -796,7 +802,7 @@ fn UpdateNodes<AllocF: Allocator<floatX>>(
         for j in 0usize..num_matches {
             let match_ = BackwardMatch(matches[j]);
             let dist: usize = match_.distance() as usize;
-            let is_dictionary_match = dist > max_distance.wrapping_add(gap);
+            let is_dictionary_match = dist > dictionary_start.wrapping_add(gap);
             let dist_code: usize = dist.wrapping_add(16).wrapping_sub(1);
             let mut dist_symbol: u16 = 0;
             let mut distextra: u32 = 0;
@@ -947,6 +953,7 @@ fn try_compute_shortest_path<
 where
     Buckets: PartialEq<Buckets>,
 {
+    let stream_offset: usize = params.stream_offset;
     let max_zopfli_len: usize = MaxZopfliLen(params);
     let mut queue: StartPosQueue;
     let mut matches = [0; MAX_NUM_MATCHES_H10];
@@ -971,6 +978,10 @@ where
         {
             let pos: usize = position.wrapping_add(i);
             let max_distance: usize = min(pos, max_backward_limit);
+            let dictionary_start: usize = min(pos.wrapping_add(stream_offset), max_backward_limit);
+            let dict_gap: usize = dictionary_start
+                .wrapping_sub(max_distance)
+                .wrapping_add(gap);
             let mut skip: usize;
             let mut num_matches: usize = FindAllMatchesH10(
                 handle,
@@ -981,7 +992,7 @@ where
                 pos,
                 num_bytes.wrapping_sub(i),
                 max_distance,
-                gap,
+                dict_gap,
                 params,
                 &mut matches[lz_matches_offset..],
             );
@@ -1027,7 +1038,7 @@ where
                         break;
                     }
                     EvaluateNode(
-                        position,
+                        position.wrapping_add(stream_offset),
                         i,
                         max_backward_limit,
                         gap,
@@ -1277,6 +1288,7 @@ fn ZopfliIterate<AllocF: Allocator<floatX>>(
     matches: &[u64],
     nodes: &mut [ZopfliNode],
 ) -> usize {
+    let stream_offset: usize = params.stream_offset;
     let max_zopfli_len: usize = MaxZopfliLen(params);
     let mut queue: StartPosQueue;
     let mut cur_match_pos: usize = 0usize;
@@ -1323,7 +1335,7 @@ fn ZopfliIterate<AllocF: Allocator<floatX>>(
                         break;
                     }
                     EvaluateNode(
-                        position,
+                        position.wrapping_add(stream_offset),
                         i,
                         max_backward_limit,
                         gap,
@@ -1409,6 +1421,7 @@ pub(crate) fn try_create_hq_zopfli_backward_references<
 where
     Buckets: PartialEq<Buckets>,
 {
+    let stream_offset: usize = params.stream_offset;
     let max_backward_limit: usize = (1usize << params.lgwin).wrapping_sub(16);
     let mut matches_size = num_bytes.checked_mul(4).ok_or(AllocError)?;
     let mut num_matches = try_alloc_cell::<u32, _>(alloc, num_bytes)?;
@@ -1440,6 +1453,11 @@ where
             {
                 let pos: usize = position.wrapping_add(i);
                 let max_distance: usize = min(pos, max_backward_limit);
+                let dictionary_start: usize =
+                    min(pos.wrapping_add(stream_offset), max_backward_limit);
+                let dict_gap: usize = dictionary_start
+                    .wrapping_sub(max_distance)
+                    .wrapping_add(gap);
                 let max_length: usize = num_bytes.wrapping_sub(i);
 
                 let mut j: usize;
@@ -1486,7 +1504,7 @@ where
                     pos,
                     max_length,
                     max_distance,
-                    gap,
+                    dict_gap,
                     params,
                     &mut matches.slice_mut()[cur_match_pos.wrapping_add(shadow_matches)..],
                 );

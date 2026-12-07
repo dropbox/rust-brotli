@@ -579,6 +579,11 @@ where
     <Alloc as Allocator<u32>>::AllocatedMemory: Send,
 {
     let num_threads = alloc_per_thread.len();
+    if params.stream_offset != 0 {
+        return Err(BrotliEncoderThreadError::ConcatenationError(
+            BroCatliResult::BrotliFileNotCraftedForConcatenation,
+        ));
+    }
     if num_threads > 1 {
         // spawn first thread without "custom dictionary" while we compute the custom dictionary for other work items
         thread_spawner.spawn(

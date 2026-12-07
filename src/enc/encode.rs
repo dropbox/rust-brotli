@@ -262,6 +262,12 @@ pub fn set_parameter(
         }
         BROTLI_PARAM_SIZE_HINT => params.size_hint = value as usize,
         BROTLI_PARAM_LARGE_WINDOW => params.large_window = value != 0,
+        BROTLI_PARAM_STREAM_OFFSET => {
+            if value > (1u32 << 30) {
+                return false;
+            }
+            params.stream_offset = value as usize;
+        }
         BROTLI_PARAM_AVOID_DISTANCE_PREFIX_SEARCH => {
             params.avoid_distance_prefix_search = value != 0
         }
@@ -305,6 +311,7 @@ pub(crate) fn encoder_parameter_from_u32(selector: u32) -> Option<BrotliEncoderP
         }
         x if x == BROTLI_PARAM_SIZE_HINT as u32 => BROTLI_PARAM_SIZE_HINT,
         x if x == BROTLI_PARAM_LARGE_WINDOW as u32 => BROTLI_PARAM_LARGE_WINDOW,
+        x if x == BROTLI_PARAM_STREAM_OFFSET as u32 => BROTLI_PARAM_STREAM_OFFSET,
         x if x == BROTLI_PARAM_Q9_5 as u32 => BROTLI_PARAM_Q9_5,
         x if x == BROTLI_METABLOCK_CALLBACK as u32 => BROTLI_METABLOCK_CALLBACK,
         x if x == BROTLI_PARAM_STRIDE_DETECTION_QUALITY as u32 => {
@@ -398,6 +405,7 @@ pub fn BrotliEncoderInitParams() -> BrotliEncoderParams {
         q9_5: false,
         lgwin: 22i32,
         lgblock: 0i32,
+        stream_offset: 0usize,
         size_hint: 0usize,
         disable_literal_context_modeling: 0i32,
         stride_detection_quality: 0,
@@ -761,12 +769,17 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
             if self.params.quality == 0i32 || self.params.quality == 1i32 {
                 lgwin = max(lgwin, 18i32);
             }
-            if !(self.params.catable && self.params.bare_stream) {
+            if !(self.params.catable && self.params.bare_stream) && self.params.stream_offset == 0 {
                 EncodeWindowBits(
                     lgwin,
                     self.params.large_window,
                     &mut self.last_bytes_,
                     &mut self.last_bytes_bits_,
+                );
+            } else if self.params.stream_offset != 0 {
+                self.params.stream_offset = min(
+                    self.params.stream_offset,
+                    (1usize << lgwin).wrapping_sub(BROTLI_WINDOW_GAP),
                 );
             }
         }
@@ -778,7 +791,16 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
                 &mut self.cmd_code_numbits_,
             );
         }
-        if self.params.catable {
+        if self.params.stream_offset != 0 {
+            // Poison the distance cache like C libbrotlienc. -16 +/- 3 stays
+            // negative (wraps to > max_backward as usize) at any stream position.
+            for item in self.dist_cache_.iter_mut() {
+                *item = -16;
+            }
+            for item in self.saved_dist_cache_.iter_mut() {
+                *item = -16;
+            }
+        } else if self.params.catable {
             // if we want to properly concatenate, then we need to ignore any distances
             // this value 0x7ffffff0 was chosen to be larger than max_distance + gap
             // but small enough so that +/-3 will not overflow (due to distance modifications)
@@ -1313,6 +1335,11 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
             return;
         }
         self.params.use_dictionary = false;
+        if self.params.stream_offset != 0 {
+            let mut opt_hasher = opt_hasher;
+            DestroyHasher(&mut self.m8, &mut opt_hasher);
+            return;
+        }
 
         self.prev_byte_ = 0;
         self.prev_byte2_ = 0;
@@ -2178,7 +2205,7 @@ where
                                 params.dist.distance_postfix_bits);
     }*/
     // why was this removed??
-    if params.quality <= 2 {
+    if params.quality <= 2 && !params.large_window {
         if try_store_meta_block_fast(
             alloc,
             data,
@@ -2453,13 +2480,14 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
                 && self.params.byte_align
                 && self.params.appendable
                 && !self.params.catable
+                && self.params.stream_offset == 0
             {
                 BrotliWritePaddingMetaBlock(&mut storage_ix, self.storage_.slice_mut());
             }
         }
         if let IsFirst::BothCatableBytesWritten = self.is_first_mb {
             // nothing to do here, move along
-        } else if !self.params.catable {
+        } else if !self.params.catable && self.params.stream_offset == 0 {
             self.is_first_mb = IsFirst::BothCatableBytesWritten;
         } else if bytes != 0 {
             assert!(self.last_processed_pos_ < 2 || self.custom_dictionary);

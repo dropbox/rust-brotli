@@ -80,7 +80,13 @@ unsafe fn help_brotli_encoder_compress_single(
 ) -> bool {
     let mut encoder = BrotliEncoderStateStruct::new(m8);
     for (i, v) in param_values.iter().enumerate() {
-        encoder.set_parameter_u32(param_key(param_keys, i), *v);
+        let key = param_key(param_keys, i);
+        if key == BrotliEncoderParameter::BROTLI_PARAM_STREAM_OFFSET as u32 && *v != 0 {
+            *encoded_size = 0;
+            BrotliEncoderDestroyInstance(&mut encoder);
+            return false;
+        }
+        encoder.set_parameter_u32(key, *v);
     }
     let mut available_in = input.len();
     let mut next_in_offset = 0usize;
@@ -162,10 +168,14 @@ pub unsafe extern "C" fn BrotliEncoderCompressMulti(
             match encoder_parameter_from_u32(param_key(param_keys, i)) {
                 Some(p) => {
                     if !set_parameter(&mut params, p, *v) {
+                        *encoded_size = 0;
                         return 0;
                     }
                 }
-                None => return 0,
+                None => {
+                    *encoded_size = 0;
+                    return 0;
+                }
             }
         }
         let mut alloc_array: [_; MAX_THREADS] = [
@@ -223,7 +233,10 @@ pub unsafe extern "C" fn BrotliEncoderCompressMulti(
                 *encoded_size = size;
                 1
             }
-            Err(_err) => 0,
+            Err(_err) => {
+                *encoded_size = 0;
+                0
+            }
         }
     })
     .unwrap_or_else(|panic_err| {
@@ -383,10 +396,14 @@ pub unsafe extern "C" fn BrotliEncoderCompressWorkPool(
             match encoder_parameter_from_u32(param_key(param_keys, i)) {
                 Some(p) => {
                     if !set_parameter(&mut params, p, *v) {
+                        *encoded_size = 0;
                         return 0;
                     }
                 }
-                None => return 0,
+                None => {
+                    *encoded_size = 0;
+                    return 0;
+                }
             }
         }
         let num_threads = min(desired_num_threads, MAX_THREADS);
@@ -444,7 +461,10 @@ pub unsafe extern "C" fn BrotliEncoderCompressWorkPool(
                 *encoded_size = size;
                 1
             }
-            Err(_err) => 0,
+            Err(_err) => {
+                *encoded_size = 0;
+                0
+            }
         }
     })
     .unwrap_or_else(|panic_err| {
