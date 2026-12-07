@@ -6,6 +6,7 @@ mod test;
 use core::cmp::{max, min};
 
 use super::command::{BrotliDistanceParams, Command, ComputeDistanceCode};
+use super::compound_dictionary::CompoundDictionaryView;
 use super::dictionary_hash::kStaticDictionaryHash;
 use super::hash_to_binary_tree::{H10Buckets, H10DefaultParams, ZopfliNode, H10};
 use super::static_dict::{
@@ -84,6 +85,8 @@ pub struct BrotliEncoderParams {
     pub lgwin: i32,
     /// log of how often metablocks should be serialized
     pub lgblock: i32,
+    /// number of bytes of input stream already processed by a different instance
+    pub stream_offset: usize,
     /// how big the source file is (or 0 if no hint is provided)
     pub size_hint: usize,
     // FIXME: this should be bool
@@ -384,7 +387,7 @@ impl<T: SliceWrapperMut<u32> + SliceWrapper<u32> + BasicHashComputer> AnyHasher 
         let mut prev_ix: usize = cur_ix.wrapping_sub(cached_backward);
         let mut is_match_found = false;
         out.len_x_code = 0usize;
-        if prev_ix < cur_ix {
+        if prev_ix < cur_ix && cached_backward <= max_backward {
             prev_ix &= ring_buffer_mask as u32 as usize;
             if compare_char == data[prev_ix.wrapping_add(best_len)] as i32 {
                 let unbroken_len: usize = FindMatchLengthWithLimitMin4(
@@ -1145,7 +1148,7 @@ impl AdvHashSpecialization for H6Sub {
     }
 }
 
-fn BackwardReferencePenaltyUsingLastDistance(distance_short_code: usize) -> u64 {
+pub(crate) fn BackwardReferencePenaltyUsingLastDistance(distance_short_code: usize) -> u64 {
     // FIXME?: double bitwise AND with the same value?
     (39u64).wrapping_add((0x0001_ca10_u64 >> (distance_short_code & 0x0e) & 0x0e))
 }
@@ -1852,14 +1855,14 @@ pub struct H42 {
     pub max_hops: usize,
 }
 
-fn BackwardReferenceScoreUsingLastDistance(copy_length: usize, h9_opts: H9Opts) -> u64 {
+pub(crate) fn BackwardReferenceScoreUsingLastDistance(copy_length: usize, h9_opts: H9Opts) -> u64 {
     ((h9_opts.literal_byte_score as u64) >> 2)
         .wrapping_mul(copy_length as u64)
         .wrapping_add((30u64 * 8u64).wrapping_mul(::core::mem::size_of::<u64>() as u64))
         .wrapping_add(15)
 }
 
-fn BackwardReferenceScore(
+pub(crate) fn BackwardReferenceScore(
     copy_length: usize,
     backward_reference_offset: usize,
     h9_opts: H9Opts,
@@ -2365,6 +2368,7 @@ fn CreateBackwardReferences<AH: AnyHasher>(
     ringbuffer: &[u8],
     ringbuffer_mask: usize,
     ringbuffer_break: Option<core::num::NonZeroUsize>,
+    compound_dict: &CompoundDictionaryView,
     params: &BrotliEncoderParams,
     hasher: &mut AH,
     dist_cache: &mut [i32],
@@ -2373,8 +2377,10 @@ fn CreateBackwardReferences<AH: AnyHasher>(
     num_commands: &mut usize,
     num_literals: &mut usize,
 ) {
-    let gap = 0usize;
+    let gap = compound_dict.total_size();
     let max_backward_limit: usize = (1usize << params.lgwin).wrapping_sub(16);
+    let position_offset: usize = params.stream_offset;
+    let opts = hasher.Opts();
     let mut new_commands_count: usize = 0;
     let mut insert_length: usize = *last_insert_len;
     let pos_end: usize = position.wrapping_add(num_bytes);
@@ -2395,6 +2401,11 @@ fn CreateBackwardReferences<AH: AnyHasher>(
     while position.wrapping_add(hasher.HashTypeLength()) < pos_end {
         let mut max_length: usize = pos_end.wrapping_sub(position);
         let mut max_distance: usize = min(position, max_backward_limit);
+        let mut dictionary_start: usize =
+            min(position.wrapping_add(position_offset), max_backward_limit);
+        let mut dict_gap: usize = dictionary_start
+            .wrapping_sub(max_distance)
+            .wrapping_add(gap);
         let mut sr = HasherSearchResult {
             len: 0,
             len_x_code: 0,
@@ -2405,7 +2416,7 @@ fn CreateBackwardReferences<AH: AnyHasher>(
         sr.len_x_code = 0usize;
         sr.distance = 0usize;
         sr.score = kMinScore;
-        if hasher.FindLongestMatch(
+        let mut found_match = hasher.FindLongestMatch(
             dictionary,
             dictionary_hash,
             ringbuffer,
@@ -2415,10 +2426,26 @@ fn CreateBackwardReferences<AH: AnyHasher>(
             position,
             max_length,
             max_distance,
-            gap,
+            dict_gap,
             params.dist.max_distance,
             &mut sr,
-        ) {
+        );
+        if !compound_dict.is_empty()
+            && compound_dict.lookup_match(
+                ringbuffer,
+                ringbuffer_mask,
+                dist_cache,
+                position,
+                max_length,
+                dictionary_start,
+                params.dist.max_distance,
+                opts,
+                &mut sr,
+            )
+        {
+            found_match = true;
+        }
+        if found_match {
             let mut delayed_backward_references_in_row: i32 = 0i32;
             max_length = max_length.wrapping_sub(1);
             'break6: loop {
@@ -2440,7 +2467,14 @@ fn CreateBackwardReferences<AH: AnyHasher>(
                     sr2.distance = 0usize;
                     sr2.score = kMinScore;
                     max_distance = min(position.wrapping_add(1), max_backward_limit);
-                    let is_match_found: bool = hasher.FindLongestMatch(
+                    dictionary_start = min(
+                        position.wrapping_add(1).wrapping_add(position_offset),
+                        max_backward_limit,
+                    );
+                    dict_gap = dictionary_start
+                        .wrapping_sub(max_distance)
+                        .wrapping_add(gap);
+                    let mut is_match_found: bool = hasher.FindLongestMatch(
                         dictionary,
                         dictionary_hash,
                         ringbuffer,
@@ -2450,10 +2484,25 @@ fn CreateBackwardReferences<AH: AnyHasher>(
                         position.wrapping_add(1),
                         max_length,
                         max_distance,
-                        gap,
+                        dict_gap,
                         params.dist.max_distance,
                         &mut sr2,
                     );
+                    if !compound_dict.is_empty()
+                        && compound_dict.lookup_match(
+                            ringbuffer,
+                            ringbuffer_mask,
+                            dist_cache,
+                            position.wrapping_add(1),
+                            max_length,
+                            dictionary_start,
+                            params.dist.max_distance,
+                            opts,
+                            &mut sr2,
+                        )
+                    {
+                        is_match_found = true;
+                    }
                     if is_match_found && (sr2.score >= sr.score.wrapping_add(cost_diff_lazy)) {
                         position = position.wrapping_add(1);
                         insert_length = insert_length.wrapping_add(1);
@@ -2474,11 +2523,14 @@ fn CreateBackwardReferences<AH: AnyHasher>(
             apply_random_heuristics = position
                 .wrapping_add((2usize).wrapping_mul(sr.len))
                 .wrapping_add(random_heuristics_window_size);
-            max_distance = min(position, max_backward_limit);
+            dictionary_start = min(position.wrapping_add(position_offset), max_backward_limit);
             {
-                let distance_code: usize =
-                    ComputeDistanceCode(sr.distance, max_distance, dist_cache);
-                if sr.distance <= max_distance && (distance_code > 0usize) {
+                let distance_code: usize = ComputeDistanceCode(
+                    sr.distance,
+                    dictionary_start.wrapping_add(gap),
+                    dist_cache,
+                );
+                if sr.distance <= dictionary_start.wrapping_add(gap) && (distance_code > 0usize) {
                     dist_cache[3] = dist_cache[2];
                     dist_cache[2] = dist_cache[1];
                     dist_cache[1] = dist_cache[0];
@@ -2564,6 +2616,7 @@ pub fn BrotliCreateBackwardReferences<
         ringbuffer,
         ringbuffer_mask,
         ringbuffer_break,
+        &CompoundDictionaryView::empty(),
         params,
         hasher_union,
         dist_cache,
@@ -2592,6 +2645,7 @@ pub(crate) fn try_create_backward_references<
     ringbuffer: &[u8],
     ringbuffer_mask: usize,
     ringbuffer_break: Option<core::num::NonZeroUsize>,
+    compound_dict: &CompoundDictionaryView,
     params: &BrotliEncoderParams,
     hasher_union: &mut UnionHasher<Alloc>,
     dist_cache: &mut [i32],
@@ -2620,6 +2674,7 @@ pub(crate) fn try_create_backward_references<
                 ringbuffer,
                 ringbuffer_mask,
                 ringbuffer_break,
+                compound_dict,
                 params,
                 hasher,
                 dist_cache,
@@ -2641,6 +2696,7 @@ pub(crate) fn try_create_backward_references<
             ringbuffer,
             ringbuffer_mask,
             ringbuffer_break,
+            compound_dict,
             params,
             hasher,
             dist_cache,
@@ -2661,6 +2717,7 @@ pub(crate) fn try_create_backward_references<
             ringbuffer,
             ringbuffer_mask,
             ringbuffer_break,
+            compound_dict,
             params,
             hasher,
             dist_cache,
@@ -2681,6 +2738,7 @@ pub(crate) fn try_create_backward_references<
             ringbuffer,
             ringbuffer_mask,
             ringbuffer_break,
+            compound_dict,
             params,
             hasher,
             dist_cache,
@@ -2701,6 +2759,7 @@ pub(crate) fn try_create_backward_references<
             ringbuffer,
             ringbuffer_mask,
             ringbuffer_break,
+            compound_dict,
             params,
             hasher,
             dist_cache,
@@ -2721,6 +2780,7 @@ pub(crate) fn try_create_backward_references<
             ringbuffer,
             ringbuffer_mask,
             ringbuffer_break,
+            compound_dict,
             params,
             hasher,
             dist_cache,
@@ -2741,6 +2801,7 @@ pub(crate) fn try_create_backward_references<
             ringbuffer,
             ringbuffer_mask,
             ringbuffer_break,
+            compound_dict,
             params,
             hasher,
             dist_cache,
@@ -2761,6 +2822,7 @@ pub(crate) fn try_create_backward_references<
             ringbuffer,
             ringbuffer_mask,
             ringbuffer_break,
+            compound_dict,
             params,
             hasher,
             dist_cache,
@@ -2781,6 +2843,7 @@ pub(crate) fn try_create_backward_references<
             ringbuffer,
             ringbuffer_mask,
             ringbuffer_break,
+            compound_dict,
             params,
             hasher,
             dist_cache,
@@ -2801,6 +2864,7 @@ pub(crate) fn try_create_backward_references<
             ringbuffer,
             ringbuffer_mask,
             ringbuffer_break,
+            compound_dict,
             params,
             hasher,
             dist_cache,

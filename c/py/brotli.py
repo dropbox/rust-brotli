@@ -294,6 +294,8 @@ BROTLI_PARAM_NPOSTFIX = 7
 #
 # Range is from 0 to (15 << NPOSTFIX) in steps of (1 << NPOSTFIX).
 BROTLI_PARAM_NDIRECT = 8
+# Number of bytes of input stream already processed by a different instance.
+BROTLI_PARAM_STREAM_OFFSET = 9
 BROTLI_PARAM_Q9_5 = 150
 BROTLI_METABLOCK_CALLBACK = 151
 BROTLI_PARAM_STRIDE_DETECTION_QUALITY = 152

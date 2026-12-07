@@ -16,6 +16,9 @@ use super::brotli_bit_stream::{
 };
 use super::combined_alloc::BrotliAlloc;
 use super::command::{get_length_code, BrotliDistanceParams, Command};
+#[cfg(feature = "std")]
+use super::compound_dictionary::StandardPreparedDictionary;
+use super::compound_dictionary::{CompoundDictionary, PreparedDictionary};
 use super::compress_fragment::try_compress_fragment_fast;
 use super::compress_fragment_two_pass::{try_compress_fragment_two_pass, BrotliWriteBits};
 use super::constants::{
@@ -192,6 +195,7 @@ pub struct BrotliEncoderStateStruct<Alloc: BrotliAlloc> {
     pub recoder_state: RecoderState,
     custom_dictionary_size: Option<core::num::NonZeroUsize>,
     custom_dictionary: bool,
+    compound_dictionary: CompoundDictionary<Alloc>,
     allocation_failed: bool,
 }
 
@@ -262,6 +266,12 @@ pub fn set_parameter(
         }
         BROTLI_PARAM_SIZE_HINT => params.size_hint = value as usize,
         BROTLI_PARAM_LARGE_WINDOW => params.large_window = value != 0,
+        BROTLI_PARAM_STREAM_OFFSET => {
+            if value > (1u32 << 30) {
+                return false;
+            }
+            params.stream_offset = value as usize;
+        }
         BROTLI_PARAM_AVOID_DISTANCE_PREFIX_SEARCH => {
             params.avoid_distance_prefix_search = value != 0
         }
@@ -305,6 +315,7 @@ pub(crate) fn encoder_parameter_from_u32(selector: u32) -> Option<BrotliEncoderP
         }
         x if x == BROTLI_PARAM_SIZE_HINT as u32 => BROTLI_PARAM_SIZE_HINT,
         x if x == BROTLI_PARAM_LARGE_WINDOW as u32 => BROTLI_PARAM_LARGE_WINDOW,
+        x if x == BROTLI_PARAM_STREAM_OFFSET as u32 => BROTLI_PARAM_STREAM_OFFSET,
         x if x == BROTLI_PARAM_Q9_5 as u32 => BROTLI_PARAM_Q9_5,
         x if x == BROTLI_METABLOCK_CALLBACK as u32 => BROTLI_METABLOCK_CALLBACK,
         x if x == BROTLI_PARAM_STRIDE_DETECTION_QUALITY as u32 => {
@@ -398,6 +409,7 @@ pub fn BrotliEncoderInitParams() -> BrotliEncoderParams {
         q9_5: false,
         lgwin: 22i32,
         lgblock: 0i32,
+        stream_offset: 0usize,
         size_hint: 0usize,
         disable_literal_context_modeling: 0i32,
         stride_detection_quality: 0,
@@ -436,6 +448,10 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
         } else {
             max_backward_distance
         };
+        let dictionary_start: u64 = min(
+            last_processed_pos.saturating_add(self.params.stream_offset as u64),
+            max_backward_distance,
+        );
         let cmd_dist: u64 = self.dist_cache_[0] as u64;
         let distance_code: u32 = last_command.restore_distance_code(&self.params.dist);
         if (distance_code < BROTLI_NUM_DISTANCE_SHORT_CODES
@@ -470,6 +486,40 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
                     last_command.copy_len_ += 1;
                     (*bytes) -= 1;
                     (*wrapped_last_processed_pos) += 1;
+                }
+            } else if !self.params.catable
+                && !self.compound_dictionary.is_empty()
+                && cmd_dist > dictionary_start
+            {
+                let compound_size = self.compound_dictionary.total_size();
+                let dist_into_dict = cmd_dist - dictionary_start;
+                if dist_into_dict - 1 < compound_size as u64 && last_copy_len < dist_into_dict {
+                    let dict = self.compound_dictionary.as_view();
+                    let address =
+                        compound_size - (dist_into_dict as usize) + (last_copy_len as usize);
+                    let (mut br_index, mut br_offset) = dict.locate(address);
+                    let mut chunk = dict.chunk_source(br_index);
+                    let ring_data =
+                        &self.ringbuffer_.data_mo.slice()[self.ringbuffer_.buffer_index..];
+                    while *bytes != 0
+                        && br_offset < chunk.len()
+                        && ring_data[*wrapped_last_processed_pos as usize & mask as usize]
+                            == chunk[br_offset]
+                    {
+                        last_command.copy_len_ += 1;
+                        (*bytes) -= 1;
+                        (*wrapped_last_processed_pos) += 1;
+                        br_offset += 1;
+                        if br_offset == chunk.len() {
+                            br_index += 1;
+                            br_offset = 0;
+                            if br_index < dict.num_chunks() {
+                                chunk = dict.chunk_source(br_index);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
                 }
             }
             /* The copy length is at most the metablock size, and thus expressible. */
@@ -546,6 +596,7 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
             recoder_state: RecoderState::new(),
             custom_dictionary: false,
             custom_dictionary_size: None,
+            compound_dictionary: CompoundDictionary::new(),
             allocation_failed: false,
         }
     }
@@ -606,6 +657,7 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
         <Alloc as Allocator<i32>>::free_cell(&mut self.m8, core::mem::take(&mut self.large_table_));
         <Alloc as Allocator<u32>>::free_cell(&mut self.m8, core::mem::take(&mut self.command_buf_));
         <Alloc as Allocator<u8>>::free_cell(&mut self.m8, core::mem::take(&mut self.literal_buf_));
+        self.compound_dictionary.destroy(&mut self.m8);
     }
 }
 
@@ -761,12 +813,17 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
             if self.params.quality == 0i32 || self.params.quality == 1i32 {
                 lgwin = max(lgwin, 18i32);
             }
-            if !(self.params.catable && self.params.bare_stream) {
+            if !(self.params.catable && self.params.bare_stream) && self.params.stream_offset == 0 {
                 EncodeWindowBits(
                     lgwin,
                     self.params.large_window,
                     &mut self.last_bytes_,
                     &mut self.last_bytes_bits_,
+                );
+            } else if self.params.stream_offset != 0 {
+                self.params.stream_offset = min(
+                    self.params.stream_offset,
+                    (1usize << lgwin).wrapping_sub(BROTLI_WINDOW_GAP),
                 );
             }
         }
@@ -778,7 +835,16 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
                 &mut self.cmd_code_numbits_,
             );
         }
-        if self.params.catable {
+        if self.params.stream_offset != 0 {
+            // Poison the distance cache like C libbrotlienc. -16 +/- 3 stays
+            // negative (wraps to > max_backward as usize) at any stream position.
+            for item in self.dist_cache_.iter_mut() {
+                *item = -16;
+            }
+            for item in self.saved_dist_cache_.iter_mut() {
+                *item = -16;
+            }
+        } else if self.params.catable {
             // if we want to properly concatenate, then we need to ignore any distances
             // this value 0x7ffffff0 was chosen to be larger than max_distance + gap
             // but small enough so that +/-3 will not overflow (due to distance modifications)
@@ -1291,6 +1357,57 @@ fn HasherPrependCustomDictionary<Alloc: alloc::Allocator<u16> + alloc::Allocator
 }
 
 impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
+    /// Prepares and attaches a raw LZ77 prefix dictionary using this encoder's
+    /// allocator (usable in `no_std`). Must be called before compression starts.
+    /// Up to 15 dictionaries may be attached, and they stay active alongside the
+    /// built-in static dictionary and `BROTLI_PARAM_STREAM_OFFSET`.
+    pub fn attach_raw_dictionary(&mut self, source: &[u8]) -> bool {
+        if self.is_initialized_ || self.custom_dictionary || self.allocation_failed {
+            return false;
+        }
+        let dict = match PreparedDictionary::try_new(&mut self.m8, source) {
+            Ok(dict) => dict,
+            Err(_) => return false,
+        };
+        match self.compound_dictionary.attach_owned(dict) {
+            Ok(()) => true,
+            Err(mut dict) => {
+                dict.free(&mut self.m8);
+                false
+            }
+        }
+    }
+
+    /// Attaches a `'static` prepared dictionary by reference without copying
+    /// (usable in `no_std`).
+    pub fn attach_prepared_dictionary_borrowed<
+        DictAlloc: Allocator<u8> + Allocator<u16> + Allocator<u32>,
+    >(
+        &mut self,
+        dict: &'static PreparedDictionary<DictAlloc>,
+    ) -> bool {
+        if self.is_initialized_ || self.custom_dictionary || self.allocation_failed {
+            return false;
+        }
+        self.compound_dictionary.attach_borrowed(dict.as_view())
+    }
+
+    /// Attaches a shared read-only prepared dictionary to this encoder without
+    /// copying. Must be called before compression starts.
+    #[cfg(feature = "std")]
+    pub fn attach_prepared_dictionary_shared(
+        &mut self,
+        dict: std::sync::Arc<StandardPreparedDictionary>,
+    ) -> bool {
+        if self.is_initialized_ || self.custom_dictionary || self.allocation_failed {
+            return false;
+        }
+        self.compound_dictionary.attach_shared(dict)
+    }
+
+    /// Sets a legacy raw custom dictionary by copying it into the sliding window
+    /// and disabling the built-in static dictionary. No-op if a prepared
+    /// compound dictionary is already attached or if `stream_offset != 0`.
     pub fn set_custom_dictionary(&mut self, size: usize, dict: &[u8]) {
         self.set_custom_dictionary_with_optional_precomputed_hasher(
             size,
@@ -1307,12 +1424,17 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
         opt_hasher: UnionHasher<Alloc>,
         is_multithreading_file_continue: bool,
     ) {
-        if self.allocation_failed {
+        if self.allocation_failed || !self.compound_dictionary.is_empty() {
             let mut opt_hasher = opt_hasher;
             DestroyHasher(&mut self.m8, &mut opt_hasher);
             return;
         }
         self.params.use_dictionary = false;
+        if self.params.stream_offset != 0 {
+            let mut opt_hasher = opt_hasher;
+            DestroyHasher(&mut self.m8, &mut opt_hasher);
+            return;
+        }
 
         self.prev_byte_ = 0;
         self.prev_byte2_ = 0;
@@ -2098,6 +2220,7 @@ fn WriteMetaBlockInternal<Alloc: BrotliAlloc, Cb>(
     mut is_last: bool,
     literal_context_mode: ContextType,
     params: &BrotliEncoderParams,
+    compound_dict_size: usize,
     lit_scratch_space: &mut <HistogramLiteral as CostAccessors>::i32vec,
     cmd_scratch_space: &mut <HistogramCommand as CostAccessors>::i32vec,
     dst_scratch_space: &mut <HistogramDistance as CostAccessors>::i32vec,
@@ -2178,7 +2301,7 @@ where
                                 params.dist.distance_postfix_bits);
     }*/
     // why was this removed??
-    if params.quality <= 2 {
+    if params.quality <= 2 && !params.large_window {
         if try_store_meta_block_fast(
             alloc,
             data,
@@ -2187,6 +2310,7 @@ where
             mask,
             is_last,
             params,
+            compound_dict_size,
             saved_dist_cache,
             commands,
             num_commands,
@@ -2208,6 +2332,7 @@ where
             mask,
             is_last,
             params,
+            compound_dict_size,
             saved_dist_cache,
             commands,
             num_commands,
@@ -2292,6 +2417,7 @@ where
             prev_byte2,
             is_last,
             &block_params,
+            compound_dict_size,
             literal_context_mode,
             saved_dist_cache,
             commands,
@@ -2453,13 +2579,14 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
                 && self.params.byte_align
                 && self.params.appendable
                 && !self.params.catable
+                && self.params.stream_offset == 0
             {
                 BrotliWritePaddingMetaBlock(&mut storage_ix, self.storage_.slice_mut());
             }
         }
         if let IsFirst::BothCatableBytesWritten = self.is_first_mb {
             // nothing to do here, move along
-        } else if !self.params.catable {
+        } else if !self.params.catable && self.params.stream_offset == 0 {
             self.is_first_mb = IsFirst::BothCatableBytesWritten;
         } else if bytes != 0 {
             assert!(self.last_processed_pos_ < 2 || self.custom_dictionary);
@@ -2646,6 +2773,11 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
         if self.num_commands_ != 0 && self.last_insert_len_ == 0 {
             self.extend_last_command(&mut bytes, &mut wrapped_last_processed_pos);
         }
+        let compound_view = if self.params.catable {
+            super::compound_dictionary::CompoundDictionaryView::empty()
+        } else {
+            self.compound_dictionary.as_view()
+        };
         if try_create_backward_references(
             &mut self.m8,
             dictionary,
@@ -2654,6 +2786,7 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
             &mut self.ringbuffer_.data_mo.slice_mut()[self.ringbuffer_.buffer_index..],
             mask as usize,
             self.custom_dictionary_size,
+            &compound_view,
             &mut self.params,
             &mut self.hasher_,
             &mut self.dist_cache_,
@@ -2707,6 +2840,11 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
             //s.storage_.slice_mut()[0] = (*s).last_bytes_ as u8;
             //s.storage_.slice_mut()[1] = ((*s).last_bytes_ >> 8) as u8;
 
+            let compound_dict_size = if self.params.catable {
+                0
+            } else {
+                self.compound_dictionary.total_size()
+            };
             if !WriteMetaBlockInternal(
                 &mut self.m8,
                 &mut self.ringbuffer_.data_mo.slice_mut()[self.ringbuffer_.buffer_index..],
@@ -2716,6 +2854,7 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
                 is_last,
                 literal_context_mode,
                 &mut self.params,
+                compound_dict_size,
                 &mut self.literal_scratch_space,
                 &mut self.command_scratch_space,
                 &mut self.distance_scratch_space,
@@ -3414,6 +3553,42 @@ mod test {
                 super::BrotliEncoderDestroyInstance(&mut s);
             }
         }
+    }
+
+    #[test]
+    fn extend_last_command_extends_compound_dictionary_across_chunks() {
+        use super::{BrotliEncoderParameter, BrotliEncoderStateStruct, Command};
+        use crate::memory::{SliceWrapper, SliceWrapperMut};
+
+        let mut s = BrotliEncoderStateStruct::new(StandardAlloc::default());
+        assert!(s.set_parameter(BrotliEncoderParameter::BROTLI_PARAM_QUALITY, 5));
+        assert!(s.set_parameter(BrotliEncoderParameter::BROTLI_PARAM_LGWIN, 16));
+        assert!(s.set_parameter(BrotliEncoderParameter::BROTLI_PARAM_STREAM_OFFSET, 100));
+        // Two 4-byte chunks: total compound dictionary size = 8 ("abcd" + "efgh").
+        assert!(s.attach_raw_dictionary(b"abcd"));
+        assert!(s.attach_raw_dictionary(b"efgh"));
+        assert!(s.ensure_initialized());
+
+        // Copy started at local pos 4 (dictionary_start = 104), distance = 104 + 8 = 112
+        // (start of chunk 0), prior_len = 2 ("ab"), next bytes in ringbuffer are "cdefghXX".
+        let input = b"xxxxabcdefghXX";
+        s.copy_input_to_ring_buffer(input.len(), input);
+        s.commands_ = crate::memory::try_alloc_cell::<Command, _>(&mut s.m8, 1).unwrap();
+        s.cmd_alloc_size_ = 1;
+        s.num_commands_ = 1;
+        s.last_processed_pos_ = 6; // 4 + prior_len(2)
+        s.dist_cache_[0] = 112;
+        s.commands_.slice_mut()[0].init(&s.params.dist, 0, 2, 2, 0);
+
+        let mut bytes = 8u32; // "cdefghXX"
+        let mut wrapped_pos = 6u32;
+        s.extend_last_command(&mut bytes, &mut wrapped_pos);
+        // Should extend across chunk boundary ("cd" + "efgh" = 6 bytes) and stop at
+        // the end of the compound dictionary, leaving 2 bytes ("XX") unconsumed.
+        assert_eq!(s.commands_.slice()[0].copy_len(), 8);
+        assert_eq!(bytes, 2);
+        assert_eq!(wrapped_pos, 12);
+        super::BrotliEncoderDestroyInstance(&mut s);
     }
 
     #[test]

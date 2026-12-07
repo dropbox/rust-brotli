@@ -14,6 +14,7 @@ use crate::enc::command::{
     combine_length_codes, BrotliDistanceParams, Command, GetCopyLengthCode, GetInsertLengthCode,
     PrefixEncodeCopyDistance,
 };
+use crate::enc::compound_dictionary::CompoundDictionaryView;
 use crate::enc::constants::{kCopyExtra, kInsExtra};
 use crate::enc::encode;
 use crate::enc::literal_cost::BrotliEstimateBitCostsForLiterals;
@@ -106,13 +107,39 @@ pub fn BrotliZopfliCreateCommands(
     commands: &mut [Command],
     num_literals: &mut usize,
 ) {
+    zopfli_create_commands(
+        num_bytes,
+        block_start,
+        max_backward_limit,
+        0,
+        nodes,
+        dist_cache,
+        last_insert_len,
+        params,
+        commands,
+        num_literals,
+    );
+}
+
+fn zopfli_create_commands(
+    num_bytes: usize,
+    block_start: usize,
+    max_backward_limit: usize,
+    gap: usize,
+    nodes: &[ZopfliNode],
+    dist_cache: &mut [i32],
+    last_insert_len: &mut usize,
+    params: &BrotliEncoderParams,
+    commands: &mut [Command],
+    num_literals: &mut usize,
+) {
     let mut pos: usize = 0usize;
     let mut offset: u32 = match (nodes[0]).u {
         Union1::next(off) => off,
         _ => 0,
     };
+    let stream_offset: usize = params.stream_offset;
     let mut i: usize;
-    let gap: usize = 0usize;
     i = 0usize;
     while offset != !(0u32) {
         {
@@ -131,8 +158,11 @@ pub fn BrotliZopfliCreateCommands(
             {
                 let distance: usize = next.copy_distance() as usize;
                 let len_code: usize = next.length_code() as usize;
-                let max_distance: usize = min(block_start.wrapping_add(pos), max_backward_limit);
-                let is_dictionary = distance > max_distance.wrapping_add(gap);
+                let dictionary_start: usize = min(
+                    block_start.wrapping_add(pos).wrapping_add(stream_offset),
+                    max_backward_limit,
+                );
+                let is_dictionary = distance > dictionary_start.wrapping_add(gap);
                 let dist_code: usize = next.distance_code() as usize;
                 commands[i].init(
                     &params.dist,
@@ -663,6 +693,44 @@ impl BackwardMatch {
     }
 }
 
+fn merge_matches_in_place(
+    buf: &mut [u64],
+    mut dst: usize,
+    mut src1: usize,
+    mut len1: usize,
+    mut src2: usize,
+    mut len2: usize,
+) {
+    while len1 > 0 && len2 > 0 {
+        let m1 = BackwardMatch(buf[src1]);
+        let m2 = BackwardMatch(buf[src2]);
+        let l1 = m1.length();
+        let l2 = m2.length();
+        if l1 < l2 || (l1 == l2 && m1.distance() < m2.distance()) {
+            buf[dst] = buf[src1];
+            src1 += 1;
+            len1 -= 1;
+        } else {
+            buf[dst] = buf[src2];
+            src2 += 1;
+            len2 -= 1;
+        }
+        dst += 1;
+    }
+    while len1 > 0 {
+        buf[dst] = buf[src1];
+        dst += 1;
+        src1 += 1;
+        len1 -= 1;
+    }
+    while len2 > 0 {
+        buf[dst] = buf[src2];
+        dst += 1;
+        src2 += 1;
+        len2 -= 1;
+    }
+}
+
 fn UpdateNodes<AllocF: Allocator<floatX>>(
     num_bytes: usize,
     block_start: usize,
@@ -670,6 +738,7 @@ fn UpdateNodes<AllocF: Allocator<floatX>>(
     ringbuffer: &[u8],
     ringbuffer_mask: usize,
     ringbuffer_break: Option<core::num::NonZeroUsize>,
+    compound_dict: &CompoundDictionaryView,
     params: &BrotliEncoderParams,
     max_backward_limit: usize,
     starting_dist_cache: &[i32],
@@ -679,16 +748,18 @@ fn UpdateNodes<AllocF: Allocator<floatX>>(
     queue: &mut StartPosQueue,
     nodes: &mut [ZopfliNode],
 ) -> usize {
+    let stream_offset: usize = params.stream_offset;
     let cur_ix: usize = block_start.wrapping_add(pos);
     let cur_ix_masked: usize = cur_ix & ringbuffer_mask;
     let max_distance: usize = min(cur_ix, max_backward_limit);
+    let dictionary_start: usize = min(cur_ix.wrapping_add(stream_offset), max_backward_limit);
     let max_len: usize = num_bytes.wrapping_sub(pos);
     let max_zopfli_len: usize = MaxZopfliLen(params);
     let min_len: usize;
     let mut result: usize = 0usize;
-    let gap: usize = 0usize;
+    let gap: usize = compound_dict.total_size();
     EvaluateNode(
-        block_start,
+        block_start.wrapping_add(stream_offset),
         pos,
         max_backward_limit,
         gap,
@@ -742,31 +813,47 @@ fn UpdateNodes<AllocF: Allocator<floatX>>(
             if cur_ix_masked.wrapping_add(best_len) > ringbuffer_mask {
                 break;
             }
-            if backward > max_distance.wrapping_add(gap) {
+            if backward > dictionary_start.wrapping_add(gap) {
                 continue;
             }
-            if backward > max_distance {
-                continue;
-            }
-            if prev_ix >= cur_ix {
-                continue;
-            }
-            prev_ix &= ringbuffer_mask;
-            if prev_ix.wrapping_add(best_len) > ringbuffer_mask
-                || continuation != ringbuffer[prev_ix.wrapping_add(best_len)]
-            {
-                continue;
-            }
-            len = fix_unbroken_len(
-                FindMatchLengthWithLimit(
-                    &ringbuffer[prev_ix..],
+            if backward <= max_distance {
+                if prev_ix >= cur_ix {
+                    continue;
+                }
+                prev_ix &= ringbuffer_mask;
+                if prev_ix.wrapping_add(best_len) > ringbuffer_mask
+                    || continuation != ringbuffer[prev_ix.wrapping_add(best_len)]
+                {
+                    continue;
+                }
+                len = fix_unbroken_len(
+                    FindMatchLengthWithLimit(
+                        &ringbuffer[prev_ix..],
+                        &ringbuffer[cur_ix_masked..],
+                        max_len,
+                    ),
+                    prev_ix,
+                    cur_ix_masked,
+                    ringbuffer_break,
+                );
+            } else if backward > dictionary_start {
+                let address = dictionary_start
+                    .wrapping_add(compound_dict.total_size())
+                    .wrapping_sub(backward);
+                let (d, offset) = compound_dict.locate(address);
+                let source = compound_dict.chunk_source(d);
+                let limit = min(source.len().wrapping_sub(offset), max_len);
+                if best_len >= limit || continuation != source[offset.wrapping_add(best_len)] {
+                    continue;
+                }
+                len = FindMatchLengthWithLimit(
+                    &source[offset..],
                     &ringbuffer[cur_ix_masked..],
-                    max_len,
-                ),
-                prev_ix,
-                cur_ix_masked,
-                ringbuffer_break,
-            );
+                    limit,
+                );
+            } else {
+                continue;
+            }
 
             let dist_cost = base_cost + model.get_distance_cost(j);
             for l in best_len.wrapping_add(1)..=len {
@@ -796,7 +883,7 @@ fn UpdateNodes<AllocF: Allocator<floatX>>(
         for j in 0usize..num_matches {
             let match_ = BackwardMatch(matches[j]);
             let dist: usize = match_.distance() as usize;
-            let is_dictionary_match = dist > max_distance.wrapping_add(gap);
+            let is_dictionary_match = dist > dictionary_start.wrapping_add(gap);
             let dist_code: usize = dist.wrapping_add(16).wrapping_sub(1);
             let mut dist_symbol: u16 = 0;
             let mut distextra: u32 = 0;
@@ -911,6 +998,7 @@ where
         ringbuffer,
         ringbuffer_mask,
         ringbuffer_break,
+        &CompoundDictionaryView::empty(),
         params,
         max_backward_limit,
         dist_cache,
@@ -938,6 +1026,7 @@ fn try_compute_shortest_path<
     ringbuffer: &[u8],
     ringbuffer_mask: usize,
     ringbuffer_break: Option<core::num::NonZeroUsize>,
+    compound_dict: &CompoundDictionaryView,
     params: &BrotliEncoderParams,
     max_backward_limit: usize,
     dist_cache: &[i32],
@@ -947,9 +1036,10 @@ fn try_compute_shortest_path<
 where
     Buckets: PartialEq<Buckets>,
 {
+    let stream_offset: usize = params.stream_offset;
     let max_zopfli_len: usize = MaxZopfliLen(params);
     let mut queue: StartPosQueue;
-    let mut matches = [0; MAX_NUM_MATCHES_H10];
+    let mut matches = [0u64; 2 * (MAX_NUM_MATCHES_H10 + 64)];
     let store_end: usize = if num_bytes >= STORE_LOOKAHEAD_H_10 {
         position
             .wrapping_add(num_bytes)
@@ -959,8 +1049,12 @@ where
         position
     };
     let mut i: usize;
-    let gap: usize = 0usize;
-    let lz_matches_offset: usize = 0usize;
+    let gap: usize = compound_dict.total_size();
+    let lz_matches_offset: usize = if compound_dict.is_empty() {
+        0usize
+    } else {
+        MAX_NUM_MATCHES_H10 + 128
+    };
     (nodes[0]).length = 0u32;
     (nodes[0]).u = Union1::cost(0.0);
     let mut model = ZopfliCostModel::try_init(m, &params.dist, num_bytes)?;
@@ -971,6 +1065,10 @@ where
         {
             let pos: usize = position.wrapping_add(i);
             let max_distance: usize = min(pos, max_backward_limit);
+            let dictionary_start: usize = min(pos.wrapping_add(stream_offset), max_backward_limit);
+            let dict_gap: usize = dictionary_start
+                .wrapping_sub(max_distance)
+                .wrapping_add(gap);
             let mut skip: usize;
             let mut num_matches: usize = FindAllMatchesH10(
                 handle,
@@ -981,10 +1079,32 @@ where
                 pos,
                 num_bytes.wrapping_sub(i),
                 max_distance,
-                gap,
+                dict_gap,
                 params,
                 &mut matches[lz_matches_offset..],
             );
+            if !compound_dict.is_empty() {
+                let cd_matches = compound_dict.lookup_all_matches(
+                    ringbuffer,
+                    ringbuffer_mask,
+                    pos,
+                    3,
+                    num_bytes.wrapping_sub(i),
+                    dictionary_start,
+                    params.dist.max_distance,
+                    &mut matches[lz_matches_offset - 64..],
+                    64,
+                );
+                merge_matches_in_place(
+                    &mut matches[..],
+                    0,
+                    lz_matches_offset - 64,
+                    cd_matches,
+                    lz_matches_offset,
+                    num_matches,
+                );
+                num_matches += cd_matches;
+            }
             if num_matches > 0
                 && BackwardMatch(matches[num_matches.wrapping_sub(1)]).length() > max_zopfli_len
             {
@@ -998,6 +1118,7 @@ where
                 ringbuffer,
                 ringbuffer_mask,
                 ringbuffer_break,
+                compound_dict,
                 params,
                 max_backward_limit,
                 dist_cache,
@@ -1027,7 +1148,7 @@ where
                         break;
                     }
                     EvaluateNode(
-                        position,
+                        position.wrapping_add(stream_offset),
                         i,
                         max_backward_limit,
                         gap,
@@ -1078,6 +1199,7 @@ pub fn BrotliCreateZopfliBackwardReferences<
         ringbuffer,
         ringbuffer_mask,
         ringbuffer_break,
+        &CompoundDictionaryView::empty(),
         params,
         hasher,
         dist_cache,
@@ -1104,6 +1226,7 @@ pub(crate) fn try_create_zopfli_backward_references<
     ringbuffer: &[u8],
     ringbuffer_mask: usize,
     ringbuffer_break: Option<core::num::NonZeroUsize>,
+    compound_dict: &CompoundDictionaryView,
     params: &BrotliEncoderParams,
     hasher: &mut H10<Alloc, Buckets, Params>,
     dist_cache: &mut [i32],
@@ -1127,6 +1250,7 @@ where
         ringbuffer,
         ringbuffer_mask,
         ringbuffer_break,
+        compound_dict,
         params,
         max_backward_limit,
         dist_cache,
@@ -1135,10 +1259,11 @@ where
     );
     if let Ok(command_count) = path {
         *num_commands = num_commands.wrapping_add(command_count);
-        BrotliZopfliCreateCommands(
+        zopfli_create_commands(
             num_bytes,
             position,
             max_backward_limit,
+            compound_dict.total_size(),
             nodes.slice(),
             dist_cache,
             last_insert_len,
@@ -1268,6 +1393,7 @@ fn ZopfliIterate<AllocF: Allocator<floatX>>(
     ringbuffer: &[u8],
     ringbuffer_mask: usize,
     ringbuffer_break: Option<core::num::NonZeroUsize>,
+    compound_dict: &CompoundDictionaryView,
     params: &BrotliEncoderParams,
     max_backward_limit: usize,
     gap: usize,
@@ -1277,6 +1403,7 @@ fn ZopfliIterate<AllocF: Allocator<floatX>>(
     matches: &[u64],
     nodes: &mut [ZopfliNode],
 ) -> usize {
+    let stream_offset: usize = params.stream_offset;
     let max_zopfli_len: usize = MaxZopfliLen(params);
     let mut queue: StartPosQueue;
     let mut cur_match_pos: usize = 0usize;
@@ -1294,6 +1421,7 @@ fn ZopfliIterate<AllocF: Allocator<floatX>>(
                 ringbuffer,
                 ringbuffer_mask,
                 ringbuffer_break,
+                compound_dict,
                 params,
                 max_backward_limit,
                 dist_cache,
@@ -1323,7 +1451,7 @@ fn ZopfliIterate<AllocF: Allocator<floatX>>(
                         break;
                     }
                     EvaluateNode(
-                        position,
+                        position.wrapping_add(stream_offset),
                         i,
                         max_backward_limit,
                         gap,
@@ -1372,6 +1500,7 @@ pub fn BrotliCreateHqZopfliBackwardReferences<
         ringbuffer,
         ringbuffer_mask,
         ringbuffer_break,
+        &CompoundDictionaryView::empty(),
         params,
         hasher,
         dist_cache,
@@ -1398,6 +1527,7 @@ pub(crate) fn try_create_hq_zopfli_backward_references<
     ringbuffer: &[u8],
     ringbuffer_mask: usize,
     ringbuffer_break: Option<core::num::NonZeroUsize>,
+    compound_dict: &CompoundDictionaryView,
     params: &BrotliEncoderParams,
     hasher: &mut H10<Alloc, Buckets, Params>,
     dist_cache: &mut [i32],
@@ -1409,6 +1539,7 @@ pub(crate) fn try_create_hq_zopfli_backward_references<
 where
     Buckets: PartialEq<Buckets>,
 {
+    let stream_offset: usize = params.stream_offset;
     let max_backward_limit: usize = (1usize << params.lgwin).wrapping_sub(16);
     let mut matches_size = num_bytes.checked_mul(4).ok_or(AllocError)?;
     let mut num_matches = try_alloc_cell::<u32, _>(alloc, num_bytes)?;
@@ -1433,13 +1564,22 @@ where
 
         let mut orig_dist_cache = [0i32; 4];
 
-        let gap: usize = 0usize;
-        let shadow_matches: usize = 0usize;
+        let gap: usize = compound_dict.total_size();
+        let shadow_matches: usize = if compound_dict.is_empty() {
+            0usize
+        } else {
+            MAX_NUM_MATCHES_H10 + 128
+        };
         i = 0usize;
         while i.wrapping_add(hasher.HashTypeLength()).wrapping_sub(1) < num_bytes {
             {
                 let pos: usize = position.wrapping_add(i);
                 let max_distance: usize = min(pos, max_backward_limit);
+                let dictionary_start: usize =
+                    min(pos.wrapping_add(stream_offset), max_backward_limit);
+                let dict_gap: usize = dictionary_start
+                    .wrapping_sub(max_distance)
+                    .wrapping_add(gap);
                 let max_length: usize = num_bytes.wrapping_sub(i);
 
                 let mut j: usize;
@@ -1477,7 +1617,7 @@ where
                         matches_size = new_size;
                     }
                 }
-                let num_found_matches: usize = FindAllMatchesH10(
+                let mut num_found_matches: usize = FindAllMatchesH10(
                     hasher,
                     dictionary, //&params.dictionary ,
                     ringbuffer,
@@ -1486,10 +1626,32 @@ where
                     pos,
                     max_length,
                     max_distance,
-                    gap,
+                    dict_gap,
                     params,
                     &mut matches.slice_mut()[cur_match_pos.wrapping_add(shadow_matches)..],
                 );
+                if !compound_dict.is_empty() {
+                    let cd_matches = compound_dict.lookup_all_matches(
+                        ringbuffer,
+                        ringbuffer_mask,
+                        pos,
+                        3,
+                        max_length,
+                        dictionary_start,
+                        params.dist.max_distance,
+                        &mut matches.slice_mut()[cur_match_pos.wrapping_add(shadow_matches - 64)..],
+                        64,
+                    );
+                    merge_matches_in_place(
+                        matches.slice_mut(),
+                        cur_match_pos,
+                        cur_match_pos.wrapping_add(shadow_matches - 64),
+                        cd_matches,
+                        cur_match_pos.wrapping_add(shadow_matches),
+                        num_found_matches,
+                    );
+                    num_found_matches += cd_matches;
+                }
                 let cur_match_end: usize = cur_match_pos.wrapping_add(num_found_matches);
                 j = cur_match_pos;
                 while j.wrapping_add(1) < cur_match_end {
@@ -1581,6 +1743,7 @@ where
                 ringbuffer,
                 ringbuffer_mask,
                 ringbuffer_break,
+                compound_dict,
                 params,
                 max_backward_limit,
                 gap,
@@ -1590,10 +1753,11 @@ where
                 matches.slice(),
                 nodes.slice_mut(),
             ));
-            BrotliZopfliCreateCommands(
+            zopfli_create_commands(
                 num_bytes,
                 position,
                 max_backward_limit,
+                gap,
                 nodes.slice(),
                 dist_cache,
                 last_insert_len,

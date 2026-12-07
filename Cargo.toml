@@ -57,6 +57,14 @@ required-features = ["std"]
 name = "worker_allocation_lengths"
 required-features = ["std"]
 
+[[test]]
+name = "stream_offset"
+required-features = ["std"]
+
+[[test]]
+name = "compound_dictionary"
+required-features = ["std"]
+
 [profile.release]
 lto = true
 incremental = false

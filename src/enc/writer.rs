@@ -15,6 +15,8 @@ pub use brotli_decompressor::{IntoIoWriter, IoWriterWrapper};
 #[cfg(feature = "std")]
 use super::backward_references::BrotliEncoderParams;
 use super::combined_alloc::BrotliAlloc;
+#[cfg(feature = "std")]
+use super::compound_dictionary::StandardPreparedDictionary;
 use super::encode::{
     BrotliEncoderDestroyInstance, BrotliEncoderOperation, BrotliEncoderParameter,
     BrotliEncoderStateStruct,
@@ -102,6 +104,24 @@ impl<W: Write> CompressorWriter<W> {
         let mut writer = Self::new(w, buffer_size, params.quality as u32, params.lgwin as u32);
         (writer.0).0.state.params = params.clone();
         writer
+    }
+
+    /// Attaches a shared prepared dictionary before compression starts.
+    pub fn attach_prepared_dictionary_shared(
+        &mut self,
+        dict: std::sync::Arc<StandardPreparedDictionary>,
+    ) -> bool {
+        (self.0).0.state.attach_prepared_dictionary_shared(dict)
+    }
+
+    /// Attaches a `'static` prepared dictionary by reference before compression starts.
+    pub fn attach_prepared_dictionary_borrowed<
+        DictAlloc: Allocator<u8> + Allocator<u16> + Allocator<u32>,
+    >(
+        &mut self,
+        dict: &'static super::compound_dictionary::PreparedDictionary<DictAlloc>,
+    ) -> bool {
+        (self.0).0.state.attach_prepared_dictionary_borrowed(dict)
     }
 
     pub fn get_ref(&self) -> &W {

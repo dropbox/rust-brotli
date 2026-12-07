@@ -15,6 +15,8 @@ pub use brotli_decompressor::{IntoIoReader, IoReaderWrapper, IoWriterWrapper};
 #[cfg(feature = "std")]
 use super::backward_references::BrotliEncoderParams;
 use super::combined_alloc::BrotliAlloc;
+#[cfg(feature = "std")]
+use super::compound_dictionary::StandardPreparedDictionary;
 use super::encode::{
     BrotliEncoderDestroyInstance, BrotliEncoderOperation, BrotliEncoderParameter,
     BrotliEncoderStateStruct,
@@ -95,6 +97,24 @@ impl<R: Read> CompressorReader<R> {
     }
     pub fn into_inner(self) -> R {
         self.0.into_inner()
+    }
+
+    /// Attaches a shared prepared dictionary before compression starts.
+    pub fn attach_prepared_dictionary_shared(
+        &mut self,
+        dict: std::sync::Arc<StandardPreparedDictionary>,
+    ) -> bool {
+        (self.0).0.state.0.attach_prepared_dictionary_shared(dict)
+    }
+
+    /// Attaches a `'static` prepared dictionary by reference before compression starts.
+    pub fn attach_prepared_dictionary_borrowed<
+        DictAlloc: Allocator<u8> + Allocator<u16> + Allocator<u32>,
+    >(
+        &mut self,
+        dict: &'static super::compound_dictionary::PreparedDictionary<DictAlloc>,
+    ) -> bool {
+        (self.0).0.state.0.attach_prepared_dictionary_borrowed(dict)
     }
 }
 
