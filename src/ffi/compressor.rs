@@ -591,6 +591,8 @@ mod test {
                 ),
                 1
             );
+            assert_eq!(CBrotliEncoderSetParameter(state, 9, 1024), 1);
+            assert_eq!(CBrotliEncoderSetParameter(state, 9, (1u32 << 30) + 1), 0);
             BrotliEncoderDestroyInstance(state);
         }
     }

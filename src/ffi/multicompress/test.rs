@@ -481,3 +481,63 @@ fn test_compress_multi_reports_zopfli_allocation_failure() {
     assert_eq!(encoded_size, 0);
     assert_eq!(live.0, 0);
 }
+
+#[test]
+fn test_compress_multi_rejects_stream_offset_for_any_thread_count() {
+    let input = b"hello world hello world";
+    let params = [
+        BrotliEncoderParameter::BROTLI_PARAM_QUALITY,
+        BrotliEncoderParameter::BROTLI_PARAM_STREAM_OFFSET,
+    ];
+    for &offset in &[128u32, (1u32 << 30) + 1] {
+        let values = [6, offset];
+        for &num_threads in &[1usize, 2] {
+            let mut encoded = [0xAAu8; 256];
+            let mut encoded_size = encoded.len();
+            let result = unsafe {
+                BrotliEncoderCompressMulti(
+                    params.len(),
+                    params.as_ptr(),
+                    values.as_ptr(),
+                    input.len(),
+                    input.as_ptr(),
+                    &mut encoded_size,
+                    encoded.as_mut_ptr(),
+                    num_threads,
+                    None,
+                    None,
+                    core::ptr::null_mut(),
+                )
+            };
+            assert_eq!(result, 0);
+            assert_eq!(encoded_size, 0);
+            assert!(encoded.iter().all(|&b| b == 0xAA));
+        }
+
+        let work_pool =
+            unsafe { BrotliEncoderCreateWorkPool(2, None, None, core::ptr::null_mut()) };
+        assert!(!work_pool.is_null());
+        let mut encoded = [0xAAu8; 256];
+        let mut encoded_size = encoded.len();
+        let result = unsafe {
+            BrotliEncoderCompressWorkPool(
+                work_pool,
+                params.len(),
+                params.as_ptr(),
+                values.as_ptr(),
+                input.len(),
+                input.as_ptr(),
+                &mut encoded_size,
+                encoded.as_mut_ptr(),
+                2,
+                None,
+                None,
+                core::ptr::null_mut(),
+            )
+        };
+        unsafe { BrotliEncoderDestroyWorkPool(work_pool) };
+        assert_eq!(result, 0);
+        assert_eq!(encoded_size, 0);
+        assert!(encoded.iter().all(|&b| b == 0xAA));
+    }
+}

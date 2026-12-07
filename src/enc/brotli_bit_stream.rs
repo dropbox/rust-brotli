@@ -289,7 +289,9 @@ fn process_command_queue<'a, CmdProcessor: interface::CommandProcessor<'a>>(
         let copy_len = copylen_code as usize;
         let actual_copy_len: usize;
         let max_distance = min(
-            recoder_state.num_bytes_encoded,
+            recoder_state
+                .num_bytes_encoded
+                .saturating_add(params.stream_offset),
             window_size_from_lgwin(params.lgwin),
         );
         assert!(inserts.len() <= mb_len);

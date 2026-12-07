@@ -84,6 +84,8 @@ pub struct BrotliEncoderParams {
     pub lgwin: i32,
     /// log of how often metablocks should be serialized
     pub lgblock: i32,
+    /// number of bytes of input stream already processed by a different instance
+    pub stream_offset: usize,
     /// how big the source file is (or 0 if no hint is provided)
     pub size_hint: usize,
     // FIXME: this should be bool
@@ -2375,6 +2377,7 @@ fn CreateBackwardReferences<AH: AnyHasher>(
 ) {
     let gap = 0usize;
     let max_backward_limit: usize = (1usize << params.lgwin).wrapping_sub(16);
+    let position_offset: usize = params.stream_offset;
     let mut new_commands_count: usize = 0;
     let mut insert_length: usize = *last_insert_len;
     let pos_end: usize = position.wrapping_add(num_bytes);
@@ -2395,6 +2398,11 @@ fn CreateBackwardReferences<AH: AnyHasher>(
     while position.wrapping_add(hasher.HashTypeLength()) < pos_end {
         let mut max_length: usize = pos_end.wrapping_sub(position);
         let mut max_distance: usize = min(position, max_backward_limit);
+        let mut dictionary_start: usize =
+            min(position.wrapping_add(position_offset), max_backward_limit);
+        let mut dict_gap: usize = dictionary_start
+            .wrapping_sub(max_distance)
+            .wrapping_add(gap);
         let mut sr = HasherSearchResult {
             len: 0,
             len_x_code: 0,
@@ -2415,7 +2423,7 @@ fn CreateBackwardReferences<AH: AnyHasher>(
             position,
             max_length,
             max_distance,
-            gap,
+            dict_gap,
             params.dist.max_distance,
             &mut sr,
         ) {
@@ -2440,6 +2448,13 @@ fn CreateBackwardReferences<AH: AnyHasher>(
                     sr2.distance = 0usize;
                     sr2.score = kMinScore;
                     max_distance = min(position.wrapping_add(1), max_backward_limit);
+                    dictionary_start = min(
+                        position.wrapping_add(1).wrapping_add(position_offset),
+                        max_backward_limit,
+                    );
+                    dict_gap = dictionary_start
+                        .wrapping_sub(max_distance)
+                        .wrapping_add(gap);
                     let is_match_found: bool = hasher.FindLongestMatch(
                         dictionary,
                         dictionary_hash,
@@ -2450,7 +2465,7 @@ fn CreateBackwardReferences<AH: AnyHasher>(
                         position.wrapping_add(1),
                         max_length,
                         max_distance,
-                        gap,
+                        dict_gap,
                         params.dist.max_distance,
                         &mut sr2,
                     );
@@ -2474,11 +2489,14 @@ fn CreateBackwardReferences<AH: AnyHasher>(
             apply_random_heuristics = position
                 .wrapping_add((2usize).wrapping_mul(sr.len))
                 .wrapping_add(random_heuristics_window_size);
-            max_distance = min(position, max_backward_limit);
+            dictionary_start = min(position.wrapping_add(position_offset), max_backward_limit);
             {
-                let distance_code: usize =
-                    ComputeDistanceCode(sr.distance, max_distance, dist_cache);
-                if sr.distance <= max_distance && (distance_code > 0usize) {
+                let distance_code: usize = ComputeDistanceCode(
+                    sr.distance,
+                    dictionary_start.wrapping_add(gap),
+                    dist_cache,
+                );
+                if sr.distance <= dictionary_start.wrapping_add(gap) && (distance_code > 0usize) {
                     dist_cache[3] = dist_cache[2];
                     dist_cache[2] = dist_cache[1];
                     dist_cache[1] = dist_cache[0];
