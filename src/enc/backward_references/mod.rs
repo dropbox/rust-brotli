@@ -1,3 +1,7 @@
+// The `unsafe` code of this module is the unchecked reads of `FastWindow`, which only the
+// `unsafe-match-search` feature compiles; the default build has none.
+#![cfg_attr(not(feature = "unsafe-match-search"), forbid(unsafe_code))]
+
 mod benchmark;
 pub mod hash_to_binary_tree;
 pub mod hq;
@@ -35,6 +39,23 @@ pub enum BrotliEncoderMode {
     BROTLI_FORCE_MSB_PRIOR = 4,
     BROTLI_FORCE_UTF8_PRIOR = 5,
     BROTLI_FORCE_SIGNED_PRIOR = 6,
+}
+
+/// A read of the window through `FastWindow`: `unsafe { $read }` with the
+/// `unsafe-match-search` feature, where the reads are unchecked and so `unsafe fn`s, and
+/// plain `$read` without it, where they are checked slice reads. Each use states why the
+/// read is in bounds (`SAFETY`).
+#[cfg(feature = "unsafe-match-search")]
+macro_rules! window_read {
+    ($read:expr) => {
+        unsafe { $read }
+    };
+}
+#[cfg(not(feature = "unsafe-match-search"))]
+macro_rules! window_read {
+    ($read:expr) => {
+        $read
+    };
 }
 
 /// The ring buffer as the H5/H6 match search reads it: the slice, the position being
@@ -83,17 +104,19 @@ impl<'a> FastWindow<'a> {
         {
             return (0, 0);
         }
-        // In bounds: `limit != 0` means `cur < limit`, so `cur + need < data.len()`, and
+        // SAFETY: `limit != 0` means `cur < limit`, so `cur + need < data.len()`, and
         // `best_len <= need`.
-        let cur_byte = self.byte(self.cur + best_len);
+        let cur_byte = window_read!(self.byte(self.cur + best_len));
         (min(self.limit, mask - best_len + 1), cur_byte)
     }
     /// The byte at `ix`.
+    #[cfg(not(feature = "unsafe-match-search"))]
     #[inline(always)]
     fn byte(&self, ix: usize) -> u8 {
         self.data[ix]
     }
     /// The four bytes at `ix`, little-endian.
+    #[cfg(not(feature = "unsafe-match-search"))]
     #[inline(always)]
     fn load32(&self, ix: usize) -> u32 {
         BROTLI_UNALIGNED_LOAD32(&self.data[ix..])
@@ -101,6 +124,7 @@ impl<'a> FastWindow<'a> {
     /// The length of the common prefix of the `limit` bytes at `prev` and at the position
     /// being matched, of which the first `from` are known to agree: 8 bytes at a time,
     /// then byte by byte, never reading past `limit`.
+    #[cfg(not(feature = "unsafe-match-search"))]
     #[inline(always)]
     fn match_len(&self, prev: usize, from: usize, limit: usize) -> usize {
         let a = &self.data[prev..prev + limit];
@@ -114,6 +138,60 @@ impl<'a> FastWindow<'a> {
             i += 8;
         }
         while i < limit && a[i] == b[i] {
+            i += 1;
+        }
+        i
+    }
+
+    /// The byte at `ix`, without a bounds check.
+    ///
+    /// # Safety
+    /// `ix < self.data.len()`.
+    #[cfg(feature = "unsafe-match-search")]
+    #[inline(always)]
+    unsafe fn byte(&self, ix: usize) -> u8 {
+        debug_assert!(ix < self.data.len());
+        // SAFETY: the caller's contract.
+        *self.data.get_unchecked(ix)
+    }
+    /// The four bytes at `ix`, little-endian, without a bounds check.
+    ///
+    /// # Safety
+    /// `ix + 4 <= self.data.len()`.
+    #[cfg(feature = "unsafe-match-search")]
+    #[inline(always)]
+    unsafe fn load32(&self, ix: usize) -> u32 {
+        debug_assert!(ix + 4 <= self.data.len());
+        // SAFETY: the caller's contract; an unaligned read of plain bytes.
+        u32::from_le(core::ptr::read_unaligned(
+            self.data.as_ptr().add(ix) as *const u32
+        ))
+    }
+    /// `match_len` without bounds checks.
+    ///
+    /// # Safety
+    /// `from <= limit`, `prev + limit <= self.data.len()` and
+    /// `self.cur + limit <= self.data.len()`.
+    #[cfg(feature = "unsafe-match-search")]
+    #[inline(always)]
+    unsafe fn match_len(&self, prev: usize, from: usize, limit: usize) -> usize {
+        debug_assert!(from <= limit);
+        debug_assert!(prev + limit <= self.data.len() && self.cur + limit <= self.data.len());
+        let a = self.data.as_ptr().add(prev);
+        let b = self.data.as_ptr().add(self.cur);
+        let mut i = from;
+        while i + 8 <= limit {
+            // SAFETY: `i + 8 <= limit`, and `limit` bytes are readable from both `a` and
+            // `b` by the caller's contract; unaligned reads of plain bytes.
+            let x = core::ptr::read_unaligned(a.add(i) as *const u64)
+                ^ core::ptr::read_unaligned(b.add(i) as *const u64);
+            if x != 0 {
+                return i + (u64::from_le(x).trailing_zeros() >> 3) as usize;
+            }
+            i += 8;
+        }
+        // SAFETY: `i < limit` in every read.
+        while i < limit && *a.add(i) == *b.add(i) {
             i += 1;
         }
         i
@@ -1975,9 +2053,9 @@ impl<
             need: max_length,
             limit: 0,
         };
-        // In bounds: `cur_ix + max_length < data.len()` and `best_len <= max_length` (the
+        // SAFETY: `cur_ix + max_length < data.len()` and `best_len <= max_length` (the
         // test above).
-        let mut cur_byte = win.byte(cur_ix + best_len);
+        let mut cur_byte = window_read!(win.byte(cur_ix + best_len));
         let last_distances =
             &distance_cache[..self.GetHasherCommon.params.num_last_distances_to_check as usize];
         for (i, &distance) in last_distances.iter().enumerate() {
@@ -1989,14 +2067,14 @@ impl<
                 continue;
             }
             let prev_ix: usize = cur_ix - backward;
-            // In bounds: `prev_ix < cur_ix` (`1 <= backward <= max_backward <= cur_ix`),
+            // SAFETY: `prev_ix < cur_ix` (`1 <= backward <= max_backward <= cur_ix`),
             // `cur_ix + max_length < data.len()` and `best_len <= max_length`: the byte at
             // `prev_ix + best_len` and the `max_length` bytes compared from both positions
             // are inside `data`.
-            if cur_byte != win.byte(prev_ix + best_len) {
+            if cur_byte != window_read!(win.byte(prev_ix + best_len)) {
                 continue;
             }
-            let unbroken_len = win.match_len(prev_ix, 0, max_length);
+            let unbroken_len = window_read!(win.match_len(prev_ix, 0, max_length));
             if unbroken_len >= 3 || (unbroken_len == 2 && i < 2) {
                 let len = match cut_at_break(unbroken_len, prev_ix, ring_buffer_break, |len| {
                     len >= 3 || (len == 2 && i < 2)
@@ -2014,8 +2092,9 @@ impl<
                         best_len = len;
                         best_distance = backward;
                         is_match_found = true;
-                        // `best_len` is a match length, at most `max_length`.
-                        cur_byte = win.byte(cur_ix + best_len);
+                        // SAFETY: `best_len` is a match length, at most `max_length`, and
+                        // `cur_ix + max_length < data.len()`.
+                        cur_byte = window_read!(win.byte(cur_ix + best_len));
                     }
                 }
             }
@@ -2055,20 +2134,20 @@ impl<
                 if backward > max_backward {
                     break;
                 }
-                // In bounds: `backward <= max_backward <= cur_ix`, so the subtraction did
+                // SAFETY: `backward <= max_backward <= cur_ix`, so the subtraction did
                 // not wrap and `prev_ix <= cur_ix`. `cur_ix + max_length < data.len()`,
                 // `best_len <= max_length` and `cur_ix + 4 <= data.len()` (the read of
                 // `cur32`): the byte at `prev_ix + best_len`, the four bytes at `prev_ix`
                 // and the `max_length` bytes compared from both positions are inside `data`.
-                if cur_byte != win.byte(prev_ix + best_len) {
+                if cur_byte != window_read!(win.byte(prev_ix + best_len)) {
                     continue;
                 }
                 // FindMatchLengthWithLimitMin4: nothing unless the first four bytes agree,
                 // then the common prefix up to `max_length`.
-                if win.load32(prev_ix) != cur32 {
+                if window_read!(win.load32(prev_ix)) != cur32 {
                     continue;
                 }
-                let unbroken_len = win.match_len(prev_ix, 4, max_length);
+                let unbroken_len = window_read!(win.match_len(prev_ix, 4, max_length));
                 // `max_length >= 4`: `unbroken_len` is 0 or at least 4, so this is the
                 // `len >= 4` for a match no break cuts.
                 if unbroken_len != 0 {
@@ -2084,8 +2163,9 @@ impl<
                         best_len = len;
                         best_distance = backward;
                         is_match_found = true;
-                        // `best_len` is a match length, at most `max_length`.
-                        cur_byte = win.byte(cur_ix + best_len);
+                        // SAFETY: `best_len` is a match length, at most `max_length`, and
+                        // `cur_ix + max_length < data.len()`.
+                        cur_byte = window_read!(win.byte(cur_ix + best_len));
                     }
                 }
             }
@@ -2159,14 +2239,14 @@ impl<
             }
             prev_ix &= ring_buffer_mask;
             let unbroken_len = if prev_ix < reach {
-                // In bounds: `prev_ix < reach` (FastWindow::reach): `prev_ix + need` and
+                // SAFETY: `prev_ix < reach` (FastWindow::reach): `prev_ix + need` and
                 // `cur_ix_masked + need` are below `data.len()`, with `need >= max_length`
                 // and `need >= best_len`. So the byte at `prev_ix + best_len` and the
                 // `max_length` bytes compared from both positions are inside `data`.
-                if cur_byte != fast.byte(prev_ix + best_len) {
+                if cur_byte != window_read!(fast.byte(prev_ix + best_len)) {
                     continue;
                 }
-                fast.match_len(prev_ix, 0, max_length)
+                window_read!(fast.match_len(prev_ix, 0, max_length))
             } else {
                 match checked_candidate(
                     data,
@@ -2230,10 +2310,10 @@ impl<
             ) as usize;
             let mut i = num_copy as usize;
             // The four bytes every candidate must share (FindMatchLengthWithLimitMin4).
-            // In bounds: `fast.limit != 0` means `cur_ix_masked + need < data.len()` with
+            // SAFETY: `fast.limit != 0` means `cur_ix_masked + need < data.len()` with
             // `need >= 4` (FastWindow::new).
             let cur32 = if fast.limit != 0 {
-                fast.load32(cur_ix_masked)
+                window_read!(fast.load32(cur_ix_masked))
             } else {
                 0
             };
@@ -2248,20 +2328,20 @@ impl<
                 }
                 prev_ix &= ring_buffer_mask;
                 let unbroken_len = if prev_ix < reach {
-                    // In bounds: `prev_ix < reach` (FastWindow::reach): `prev_ix + need`
+                    // SAFETY: `prev_ix < reach` (FastWindow::reach): `prev_ix + need`
                     // and `cur_ix_masked + need` are below `data.len()`, with `need` at
                     // least `max_length`, `best_len` and 4. So the byte at
                     // `prev_ix + best_len`, the four bytes at `prev_ix` and the `max_length`
                     // bytes compared from both positions are inside `data`.
-                    if cur_byte != fast.byte(prev_ix + best_len) {
+                    if cur_byte != window_read!(fast.byte(prev_ix + best_len)) {
                         continue;
                     }
                     // FindMatchLengthWithLimitMin4: nothing unless the first four bytes
                     // agree, then the common prefix up to `max_length`.
-                    if fast.load32(prev_ix) != cur32 {
+                    if window_read!(fast.load32(prev_ix)) != cur32 {
                         continue;
                     }
-                    fast.match_len(prev_ix, 4, max_length)
+                    window_read!(fast.match_len(prev_ix, 4, max_length))
                 } else {
                     match checked_candidate(
                         data,
