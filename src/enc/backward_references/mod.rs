@@ -37,24 +37,192 @@ pub enum BrotliEncoderMode {
     BROTLI_FORCE_SIGNED_PRIOR = 6,
 }
 
+/// The ring buffer as the H5/H6 match search reads it: the slice, the position being
+/// matched, and the bound below which a candidate position needs none of the ring-end
+/// tests. Built once per search; `reach` turns those tests into one comparison per
+/// candidate.
+#[derive(Clone, Copy)]
+struct FastWindow<'a> {
+    data: &'a [u8],
+    cur: usize,
+    /// How many bytes are readable from a covered position, less one: at least the
+    /// `max_length` of the search, the best length it started with, and 4.
+    need: usize,
+    /// Positions `p < limit` have `p + need < data.len()`. 0 (nothing covered) when the
+    /// position being matched is itself not that far inside.
+    limit: usize,
+}
+
+impl<'a> FastWindow<'a> {
+    #[inline(always)]
+    fn new(data: &'a [u8], cur: usize, need: usize) -> Self {
+        let need = max(need, 4);
+        let mut limit = data.len().saturating_sub(need);
+        if cur >= limit {
+            limit = 0;
+        }
+        FastWindow {
+            data,
+            cur,
+            need,
+            limit,
+        }
+    }
+    /// The bound for a candidate at the current best length, and the byte of the position
+    /// being matched that a candidate has to equal there. A candidate `p < reach`:
+    /// - is covered: `p + need < data.len()`, as is the position being matched;
+    /// - has `best_len <= need`, so both bytes at `+ best_len` are inside the slice;
+    /// - passes the two ring-end tests of the candidate loops: `p + best_len` and
+    ///   `cur + best_len` are both at most `mask`.
+    ///
+    /// `reach` is 0 when any of that fails for every candidate; those take
+    /// `checked_candidate`.
+    #[inline(always)]
+    fn reach(&self, best_len: usize, mask: usize) -> (usize, u8) {
+        if self.limit == 0 || best_len > self.need || best_len > mask || self.cur + best_len > mask
+        {
+            return (0, 0);
+        }
+        // In bounds: `limit != 0` means `cur < limit`, so `cur + need < data.len()`, and
+        // `best_len <= need`.
+        let cur_byte = self.byte(self.cur + best_len);
+        (min(self.limit, mask - best_len + 1), cur_byte)
+    }
+    /// The byte at `ix`.
+    #[inline(always)]
+    fn byte(&self, ix: usize) -> u8 {
+        self.data[ix]
+    }
+    /// The four bytes at `ix`, little-endian.
+    #[inline(always)]
+    fn load32(&self, ix: usize) -> u32 {
+        BROTLI_UNALIGNED_LOAD32(&self.data[ix..])
+    }
+    /// The length of the common prefix of the `limit` bytes at `prev` and at the position
+    /// being matched, of which the first `from` are known to agree: 8 bytes at a time,
+    /// then byte by byte, never reading past `limit`.
+    #[inline(always)]
+    fn match_len(&self, prev: usize, from: usize, limit: usize) -> usize {
+        let a = &self.data[prev..prev + limit];
+        let b = &self.data[self.cur..self.cur + limit];
+        let mut i = from;
+        while i + 8 <= limit {
+            let x = BROTLI_UNALIGNED_LOAD64(&a[i..]) ^ BROTLI_UNALIGNED_LOAD64(&b[i..]);
+            if x != 0 {
+                return i + (x.trailing_zeros() >> 3) as usize;
+            }
+            i += 8;
+        }
+        while i < limit && a[i] == b[i] {
+            i += 1;
+        }
+        i
+    }
+}
+
+/// One candidate of a match search, tested as the search did before `FastWindow`, for the
+/// candidates `FastWindow::reach` leaves out (near the end of the ring or of the slice):
+/// `None` where the search goes on to the next candidate, else the unbroken match length
+/// (`FindMatchLengthWithLimitMin4` for a hash bucket's candidate, `min4`).
+#[cold]
+#[inline(never)]
+fn checked_candidate(
+    data: &[u8],
+    cur_ix_masked: usize,
+    prev_ix: usize,
+    best_len: usize,
+    max_length: usize,
+    ring_buffer_mask: usize,
+    min4: bool,
+) -> Option<usize> {
+    let cur_data = data.split_at(cur_ix_masked).1;
+    if cur_ix_masked.wrapping_add(best_len) > ring_buffer_mask
+        || prev_ix.wrapping_add(best_len) > ring_buffer_mask
+        || cur_data[best_len] != data[prev_ix.wrapping_add(best_len)]
+    {
+        return None;
+    }
+    let prev_data = data.split_at(prev_ix).1;
+    Some(if min4 {
+        FindMatchLengthWithLimitMin4(prev_data, cur_data, max_length)
+    } else {
+        FindMatchLengthWithLimit(prev_data, cur_data, max_length)
+    })
+}
+
+/// What stays the same from one match search to the next while a block's backward
+/// references are made: passed by reference, so that a search takes six arguments and not
+/// twelve.
+pub struct MatchSearch<'a> {
+    pub dictionary: Option<&'a BrotliDictionary>,
+    pub dictionary_hash: &'a [u16],
+    pub data: &'a [u8],
+    pub ring_buffer_mask: usize,
+    pub ring_buffer_break: Option<core::num::NonZeroUsize>,
+    pub gap: usize,
+    pub max_distance: usize,
+}
+
 /// This code takes a length and checks if there's an "end of dictionary" marker at the
 ///  "ring_buffer_break"point. This marks where a backwards reference cannot pull data through.
 /// A match must stop at the end of the dictionary and cannot span the end of the dictionary
 /// and beginning of the file.  ring_buffer_break is only set true for custom LZ77 dictionary.
 /// IMPORTANT: This can shorten a >= 4 byte match to 1, 2, or 3 bytes.
 /// Match finders must check the minimum supported copy length AFTER calling it.
+#[inline(always)]
 fn fix_unbroken_len(
     unbroken_len: usize,
     prev_ix: usize,
     _cur_ix_masked: usize,
     ring_buffer_break: Option<core::num::NonZeroUsize>,
 ) -> usize {
-    if let Some(br) = ring_buffer_break {
-        if prev_ix < usize::from(br) && prev_ix + unbroken_len > usize::from(br) {
-            return usize::from(br) - prev_ix;
-        }
+    match ring_buffer_break {
+        None => unbroken_len,
+        Some(br) => fix_broken_len(unbroken_len, prev_ix, usize::from(br)),
     }
-    return unbroken_len;
+}
+/// Out of line: a break exists only with a custom LZ77 dictionary, and as a call it costs
+/// the searches without one a test and a branch, not two conditional moves.
+#[cold]
+#[inline(never)]
+fn fix_broken_len(unbroken_len: usize, prev_ix: usize, br: usize) -> usize {
+    if prev_ix < br && prev_ix + unbroken_len > br {
+        return br - prev_ix;
+    }
+    unbroken_len
+}
+/// For the `AdvHasher` searches: a candidate's length after the cut at a custom LZ77
+/// dictionary's end, or `None` when the cut leaves it shorter than the search accepts
+/// (`long_enough`). The caller tests the unbroken length first, with the same test; that
+/// gives the same result as testing only the cut length, because a cut never lengthens a
+/// match. So without a dictionary the loop pays for one test, and a cut match is tested
+/// again out of line: with the second test inline the loops took about 1% more cycles.
+#[inline(always)]
+fn cut_at_break(
+    unbroken_len: usize,
+    prev_ix: usize,
+    ring_buffer_break: Option<core::num::NonZeroUsize>,
+    long_enough: impl FnOnce(usize) -> bool,
+) -> Option<usize> {
+    match ring_buffer_break {
+        None => Some(unbroken_len),
+        Some(br) => cut_broken_len(unbroken_len, prev_ix, usize::from(br), long_enough),
+    }
+}
+#[cold]
+#[inline(never)]
+fn cut_broken_len(
+    unbroken_len: usize,
+    prev_ix: usize,
+    br: usize,
+    long_enough: impl FnOnce(usize) -> bool,
+) -> Option<usize> {
+    let len = fix_broken_len(unbroken_len, prev_ix, br);
+    if long_enough(len) {
+        Some(len)
+    } else {
+        None
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BrotliHasherParams {
@@ -188,6 +356,31 @@ pub trait AnyHasher {
         max_distance: usize,
         out: &mut HasherSearchResult,
     ) -> bool;
+    /// `FindLongestMatch` with the arguments that do not change during a block in `search`.
+    fn FindLongestMatchIn(
+        &mut self,
+        search: &MatchSearch,
+        distance_cache: &[i32],
+        cur_ix: usize,
+        max_length: usize,
+        max_backward: usize,
+        out: &mut HasherSearchResult,
+    ) -> bool {
+        self.FindLongestMatch(
+            search.dictionary,
+            search.dictionary_hash,
+            search.data,
+            search.ring_buffer_mask,
+            search.ring_buffer_break,
+            distance_cache,
+            cur_ix,
+            max_length,
+            max_backward,
+            search.gap,
+            search.max_distance,
+            out,
+        )
+    }
     fn Store(&mut self, data: &[u8], mask: usize, ix: usize);
     fn Store4Vec4(&mut self, data: &[u8], mask: usize, ix: usize) {
         for i in 0..4 {
@@ -1155,6 +1348,41 @@ impl<
         Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>,
     > AdvHasher<Specialization, Alloc>
 {
+    /// `Store` for each position of `ix_start..ix_end`, with the bounds tested once for
+    /// the span and not at each position: the same
+    /// table writes in the same order.
+    #[inline(always)]
+    fn store_span(&mut self, data: &[u8], mask: usize, ix_start: usize, ix_end: usize) {
+        let bucket_size = self.specialization.bucket_size() as usize;
+        let block_bits = self.specialization.block_bits();
+        let block_mask = self.specialization.block_mask();
+        let shift = self.specialization.hash_shift();
+        let lookahead = self.specialization.StoreLookahead();
+        if ix_start < ix_end
+            && lookahead == 4
+            && self.num.slice().len() == bucket_size
+            && self.buckets.slice().len() == bucket_size << block_bits
+            && ix_end - 1 <= mask
+            && ix_end - 1 + lookahead <= data.len()
+        {
+            // No position wraps (`ix & mask == ix`), and each has its four bytes: the
+            // windows of the span are the positions' own.
+            let num = self.num.slice_mut();
+            let buckets = self.buckets.slice_mut();
+            let span = &data[ix_start..ix_end - 1 + lookahead];
+            for (ix, window) in (ix_start..ix_end).zip(span.windows(lookahead)) {
+                let key = (self.specialization.load_and_mix_word(window) >> shift) as u32 as usize;
+                let num_ref = &mut num[key];
+                let minor_ix = (u32::from(*num_ref) & block_mask) as usize;
+                buckets[minor_ix.wrapping_add(((key as u32) << block_bits) as usize)] = ix as u32;
+                *num_ref = num_ref.wrapping_add(1);
+            }
+            return;
+        }
+        for i in ix_start..ix_end {
+            self.Store(data, mask, i);
+        }
+    }
     // 7 opt
     // returns a new ix_start
     fn StoreRangeOptBatch(
@@ -1640,9 +1868,8 @@ impl<
         }
     }
     fn StoreRange(&mut self, data: &[u8], mask: usize, ix_start: usize, ix_end: usize) {
-        for i in self.StoreRangeOptBatch(data, mask, ix_start, ix_end)..ix_end {
-            self.Store(data, mask, i);
-        }
+        let ix_start = self.StoreRangeOptBatch(data, mask, ix_start, ix_end);
+        self.store_span(data, mask, ix_start, ix_end);
     }
     fn BulkStoreRange(&mut self, data: &[u8], mask: usize, mut ix_start: usize, ix_end: usize) {
         /*
@@ -1661,9 +1888,7 @@ impl<
         }
          */
         ix_start = self.BulkStoreRangeOptMemFetch(data, mask, ix_start, ix_end);
-        for i in ix_start..ix_end {
-            self.Store(data, mask, i);
-        }
+        self.store_span(data, mask, ix_start, ix_end);
     }
 
     fn FindLongestMatch(
@@ -1681,6 +1906,239 @@ impl<
         max_distance: usize,
         out: &mut HasherSearchResult,
     ) -> bool {
+        self.FindLongestMatchIn(
+            &MatchSearch {
+                dictionary,
+                dictionary_hash,
+                data,
+                ring_buffer_mask,
+                ring_buffer_break,
+                gap,
+                max_distance,
+            },
+            distance_cache,
+            cur_ix,
+            max_length,
+            max_backward,
+            out,
+        )
+    }
+
+    #[inline(always)]
+    fn FindLongestMatchIn(
+        &mut self,
+        search: &MatchSearch,
+        distance_cache: &[i32],
+        cur_ix: usize,
+        max_length: usize,
+        max_backward: usize,
+        out: &mut HasherSearchResult,
+    ) -> bool {
+        let data = search.data;
+        let ring_buffer_mask = search.ring_buffer_mask;
+        // The straight window: the position being matched and the `max_length` bytes after
+        // it lie before the end of the ring and of the slice, nothing has wrapped yet
+        // (`cur_ix` is its own masked value), and every candidate a search accepts is
+        // `backward <= max_backward <= cur_ix` bytes behind, so at `cur_ix - backward` in
+        // `0..=cur_ix`, unmasked. The ring-end tests (`cur_ix_masked + best_len`
+        // and `prev_ix + best_len` at most `mask`) hold for every such candidate, since
+        // `best_len <= max_length` throughout: it starts so and only becomes a match
+        // length, which `max_length` bounds. Any search of an input no longer than the
+        // ring is of this kind; the others take `find_longest_match_wrapped`.
+        let straight_end = min(data.len(), ring_buffer_mask.wrapping_add(1));
+        if !(cur_ix < straight_end
+            && max_length < straight_end - cur_ix
+            && max_backward <= cur_ix
+            && out.len <= max_length)
+        {
+            return self.find_longest_match_wrapped(
+                search,
+                distance_cache,
+                cur_ix,
+                max_length,
+                max_backward,
+                out,
+            );
+        }
+        let ring_buffer_break = search.ring_buffer_break;
+        let opts = self.Opts();
+        let mut is_match_found = false;
+        let mut best_score: u64 = out.score;
+        let mut best_len: usize = out.len;
+        let mut best_distance: usize = 0;
+        out.len = 0usize;
+        out.len_x_code = 0usize;
+        let cur_data = data.split_at(cur_ix).1;
+        let win = FastWindow {
+            data,
+            cur: cur_ix,
+            need: max_length,
+            limit: 0,
+        };
+        // In bounds: `cur_ix + max_length < data.len()` and `best_len <= max_length` (the
+        // test above).
+        let mut cur_byte = win.byte(cur_ix + best_len);
+        let last_distances =
+            &distance_cache[..self.GetHasherCommon.params.num_last_distances_to_check as usize];
+        for (i, &distance) in last_distances.iter().enumerate() {
+            let backward: usize = distance as usize;
+            // `prev_ix >= cur_ix || backward > max_backward`: with `max_backward <= cur_ix`
+            // (the test above) that is `backward` outside `1..=max_backward`, as one
+            // comparison.
+            if backward.wrapping_sub(1) >= max_backward {
+                continue;
+            }
+            let prev_ix: usize = cur_ix - backward;
+            // In bounds: `prev_ix < cur_ix` (`1 <= backward <= max_backward <= cur_ix`),
+            // `cur_ix + max_length < data.len()` and `best_len <= max_length`: the byte at
+            // `prev_ix + best_len` and the `max_length` bytes compared from both positions
+            // are inside `data`.
+            if cur_byte != win.byte(prev_ix + best_len) {
+                continue;
+            }
+            let unbroken_len = win.match_len(prev_ix, 0, max_length);
+            if unbroken_len >= 3 || (unbroken_len == 2 && i < 2) {
+                let len = match cut_at_break(unbroken_len, prev_ix, ring_buffer_break, |len| {
+                    len >= 3 || (len == 2 && i < 2)
+                }) {
+                    Some(len) => len,
+                    None => continue,
+                };
+                let mut score: u64 = BackwardReferenceScoreUsingLastDistance(len, opts);
+                if best_score < score {
+                    if i != 0 {
+                        score = score.wrapping_sub(BackwardReferencePenaltyUsingLastDistance(i));
+                    }
+                    if best_score < score {
+                        best_score = score;
+                        best_len = len;
+                        best_distance = backward;
+                        is_match_found = true;
+                        // `best_len` is a match length, at most `max_length`.
+                        cur_byte = win.byte(cur_ix + best_len);
+                    }
+                }
+            }
+        }
+
+        // The four bytes hashed are the four every candidate of the bucket must share
+        // (FindMatchLengthWithLimitMin4). A checked read: it also shows the loop below
+        // that `cur_ix + 4 <= data.len()`.
+        let cur32 = BROTLI_UNALIGNED_LOAD32(cur_data);
+        let key: u32 = self.HashBytes(cur_data) as u32;
+        let common_block_bits = self.specialization.block_bits();
+        let num_ref_mut = &mut self.num.slice_mut()[key as usize];
+        let num_copy = *num_ref_mut;
+        let bucket: &mut [u32] = self
+            .buckets
+            .slice_mut()
+            .split_at_mut((key << common_block_bits) as usize)
+            .1
+            .split_at_mut(self.specialization.block_size() as usize)
+            .0;
+        assert!(bucket.len() > self.specialization.block_mask() as usize);
+        // A bucket's candidate counts only from four bytes on (FindLongestMatchIn below,
+        // and `len >= 4`), so with `max_length < 4` none is taken; that happens only
+        // in the crate's benchmarks, CreateBackwardReferences asks for at least 4.
+        if num_copy != 0 && max_length >= 4 {
+            let down: usize = max(
+                i32::from(num_copy) - self.specialization.block_size() as i32,
+                0,
+            ) as usize;
+            let mut i = num_copy as usize;
+            while i > down {
+                i -= 1;
+                let prev_ix = bucket[i & self.specialization.block_mask() as usize] as usize;
+                let backward = cur_ix.wrapping_sub(prev_ix);
+                // Tested before the candidate's byte: the loop stopped here on both outcomes
+                // of that test anyway.
+                if backward > max_backward {
+                    break;
+                }
+                // In bounds: `backward <= max_backward <= cur_ix`, so the subtraction did
+                // not wrap and `prev_ix <= cur_ix`. `cur_ix + max_length < data.len()`,
+                // `best_len <= max_length` and `cur_ix + 4 <= data.len()` (the read of
+                // `cur32`): the byte at `prev_ix + best_len`, the four bytes at `prev_ix`
+                // and the `max_length` bytes compared from both positions are inside `data`.
+                if cur_byte != win.byte(prev_ix + best_len) {
+                    continue;
+                }
+                // FindMatchLengthWithLimitMin4: nothing unless the first four bytes agree,
+                // then the common prefix up to `max_length`.
+                if win.load32(prev_ix) != cur32 {
+                    continue;
+                }
+                let unbroken_len = win.match_len(prev_ix, 4, max_length);
+                // `max_length >= 4`: `unbroken_len` is 0 or at least 4, so this is the
+                // `len >= 4` for a match no break cuts.
+                if unbroken_len != 0 {
+                    let len = match cut_at_break(unbroken_len, prev_ix, ring_buffer_break, |len| {
+                        len >= 4
+                    }) {
+                        Some(len) => len,
+                        None => continue,
+                    };
+                    let score: u64 = BackwardReferenceScore(len, backward, opts);
+                    if best_score < score {
+                        best_score = score;
+                        best_len = len;
+                        best_distance = backward;
+                        is_match_found = true;
+                        // `best_len` is a match length, at most `max_length`.
+                        cur_byte = win.byte(cur_ix + best_len);
+                    }
+                }
+            }
+        }
+        bucket[(num_copy as u32 & self.specialization.block_mask()) as usize] = cur_ix as u32;
+        *num_ref_mut = num_ref_mut.wrapping_add(1);
+
+        if is_match_found {
+            // Stored once at the end: nothing reads them in between.
+            out.len = best_len;
+            out.distance = best_distance;
+            out.score = best_score;
+            return true;
+        }
+        match search.dictionary {
+            Some(dictionary) => SearchInStaticDictionary(
+                dictionary,
+                search.dictionary_hash,
+                self,
+                cur_data,
+                max_length,
+                max_backward.wrapping_add(search.gap),
+                search.max_distance,
+                out,
+                false,
+            ),
+            None => false,
+        }
+    }
+}
+
+impl<
+        Specialization: AdvHashSpecialization + Clone,
+        Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>,
+    > AdvHasher<Specialization, Alloc>
+{
+    /// `FindLongestMatchIn` for the searches that are not in the straight window: the ring
+    /// has wrapped, or the position is within `max_length` of the end of the ring or of
+    /// the slice. Each candidate is tested against `FastWindow::reach`, and the ones
+    /// outside it take `checked_candidate`.
+    #[inline(never)]
+    fn find_longest_match_wrapped(
+        &mut self,
+        search: &MatchSearch,
+        distance_cache: &[i32],
+        cur_ix: usize,
+        max_length: usize,
+        max_backward: usize,
+        out: &mut HasherSearchResult,
+    ) -> bool {
+        let data = search.data;
+        let ring_buffer_mask = search.ring_buffer_mask;
+        let ring_buffer_break = search.ring_buffer_break;
         let opts = self.Opts();
         let cur_ix_masked: usize = cur_ix & ring_buffer_mask;
         let mut is_match_found = false;
@@ -1689,24 +2147,47 @@ impl<
         out.len = 0usize;
         out.len_x_code = 0usize;
         let cur_data = data.split_at(cur_ix_masked).1;
-        for i in 0..self.GetHasherCommon.params.num_last_distances_to_check as usize {
-            let backward: usize = distance_cache[i] as usize;
+        let fast = FastWindow::new(data, cur_ix_masked, max(max_length, best_len));
+        let (mut reach, mut cur_byte) = fast.reach(best_len, ring_buffer_mask);
+        let last_distances =
+            &distance_cache[..self.GetHasherCommon.params.num_last_distances_to_check as usize];
+        for (i, &distance) in last_distances.iter().enumerate() {
+            let backward: usize = distance as usize;
             let mut prev_ix: usize = cur_ix.wrapping_sub(backward);
             if prev_ix >= cur_ix || backward > max_backward {
                 continue;
             }
             prev_ix &= ring_buffer_mask;
-            if (cur_ix_masked.wrapping_add(best_len) > ring_buffer_mask
-                || prev_ix.wrapping_add(best_len) > ring_buffer_mask
-                || cur_data[best_len] != data[prev_ix.wrapping_add(best_len)])
-            {
-                continue;
-            }
-            let prev_data = data.split_at(prev_ix).1;
-
-            let unbroken_len = FindMatchLengthWithLimit(prev_data, cur_data, max_length);
-            let len = fix_unbroken_len(unbroken_len, prev_ix, cur_ix_masked, ring_buffer_break);
-            if len >= 3 || (len == 2 && i < 2) {
+            let unbroken_len = if prev_ix < reach {
+                // In bounds: `prev_ix < reach` (FastWindow::reach): `prev_ix + need` and
+                // `cur_ix_masked + need` are below `data.len()`, with `need >= max_length`
+                // and `need >= best_len`. So the byte at `prev_ix + best_len` and the
+                // `max_length` bytes compared from both positions are inside `data`.
+                if cur_byte != fast.byte(prev_ix + best_len) {
+                    continue;
+                }
+                fast.match_len(prev_ix, 0, max_length)
+            } else {
+                match checked_candidate(
+                    data,
+                    cur_ix_masked,
+                    prev_ix,
+                    best_len,
+                    max_length,
+                    ring_buffer_mask,
+                    false,
+                ) {
+                    Some(len) => len,
+                    None => continue,
+                }
+            };
+            if unbroken_len >= 3 || (unbroken_len == 2 && i < 2) {
+                let len = match cut_at_break(unbroken_len, prev_ix, ring_buffer_break, |len| {
+                    len >= 3 || (len == 2 && i < 2)
+                }) {
+                    Some(len) => len,
+                    None => continue,
+                };
                 let mut score: u64 = BackwardReferenceScoreUsingLastDistance(len, opts);
                 if best_score < score {
                     if i != 0 {
@@ -1719,6 +2200,9 @@ impl<
                         out.distance = backward;
                         out.score = best_score;
                         is_match_found = true;
+                        let r = fast.reach(best_len, ring_buffer_mask);
+                        reach = r.0;
+                        cur_byte = r.1;
                     }
                 }
             }
@@ -1736,33 +2220,71 @@ impl<
             .split_at_mut(self.specialization.block_size() as usize)
             .0;
         assert!(bucket.len() > self.specialization.block_mask() as usize);
-        if num_copy != 0 {
+        // A bucket's candidate counts only from four bytes on (FindLongestMatchIn below,
+        // and `len >= 4`), so with `max_length < 4` none is taken; that happens only
+        // in the crate's benchmarks, CreateBackwardReferences asks for at least 4.
+        if num_copy != 0 && max_length >= 4 {
             let down: usize = max(
                 i32::from(num_copy) - self.specialization.block_size() as i32,
                 0,
             ) as usize;
             let mut i = num_copy as usize;
+            // The four bytes every candidate must share (FindMatchLengthWithLimitMin4).
+            // In bounds: `fast.limit != 0` means `cur_ix_masked + need < data.len()` with
+            // `need >= 4` (FastWindow::new).
+            let cur32 = if fast.limit != 0 {
+                fast.load32(cur_ix_masked)
+            } else {
+                0
+            };
             while i > down {
                 i -= 1;
                 let mut prev_ix = bucket[i & self.specialization.block_mask() as usize] as usize;
                 let backward = cur_ix.wrapping_sub(prev_ix);
-                prev_ix &= ring_buffer_mask;
-                if (cur_ix_masked.wrapping_add(best_len) > ring_buffer_mask
-                    || prev_ix.wrapping_add(best_len) > ring_buffer_mask
-                    || cur_data[best_len] != data[prev_ix.wrapping_add(best_len)])
-                {
-                    if backward > max_backward {
-                        break;
-                    }
-                    continue;
-                }
+                // Tested before the candidate's byte: the loop stopped here on both outcomes
+                // of that test anyway.
                 if backward > max_backward {
                     break;
                 }
-                let prev_data = data.split_at(prev_ix).1;
-                let unbroken_len = FindMatchLengthWithLimitMin4(prev_data, cur_data, max_length);
-                let len = fix_unbroken_len(unbroken_len, prev_ix, cur_ix_masked, ring_buffer_break);
-                if len >= 4 {
+                prev_ix &= ring_buffer_mask;
+                let unbroken_len = if prev_ix < reach {
+                    // In bounds: `prev_ix < reach` (FastWindow::reach): `prev_ix + need`
+                    // and `cur_ix_masked + need` are below `data.len()`, with `need` at
+                    // least `max_length`, `best_len` and 4. So the byte at
+                    // `prev_ix + best_len`, the four bytes at `prev_ix` and the `max_length`
+                    // bytes compared from both positions are inside `data`.
+                    if cur_byte != fast.byte(prev_ix + best_len) {
+                        continue;
+                    }
+                    // FindMatchLengthWithLimitMin4: nothing unless the first four bytes
+                    // agree, then the common prefix up to `max_length`.
+                    if fast.load32(prev_ix) != cur32 {
+                        continue;
+                    }
+                    fast.match_len(prev_ix, 4, max_length)
+                } else {
+                    match checked_candidate(
+                        data,
+                        cur_ix_masked,
+                        prev_ix,
+                        best_len,
+                        max_length,
+                        ring_buffer_mask,
+                        true,
+                    ) {
+                        Some(len) => len,
+                        None => continue,
+                    }
+                };
+                // `max_length >= 4`: `unbroken_len` is 0 or at least 4, so this is the
+                // `len >= 4` for a match no break cuts.
+                if unbroken_len != 0 {
+                    let len = match cut_at_break(unbroken_len, prev_ix, ring_buffer_break, |len| {
+                        len >= 4
+                    }) {
+                        Some(len) => len,
+                        None => continue,
+                    };
                     let score: u64 = BackwardReferenceScore(len, backward, opts);
                     if best_score < score {
                         best_score = score;
@@ -1771,6 +2293,9 @@ impl<
                         out.distance = backward;
                         out.score = best_score;
                         is_match_found = true;
+                        let r = fast.reach(best_len, ring_buffer_mask);
+                        reach = r.0;
+                        cur_byte = r.1;
                     }
                 }
             }
@@ -1778,16 +2303,16 @@ impl<
         bucket[(num_copy as u32 & self.specialization.block_mask()) as usize] = cur_ix as u32;
         *num_ref_mut = num_ref_mut.wrapping_add(1);
 
-        if !is_match_found && dictionary.is_some() {
+        if let (false, Some(dictionary)) = (is_match_found, search.dictionary) {
             let (_, cur_data) = data.split_at(cur_ix_masked);
             is_match_found = SearchInStaticDictionary(
-                dictionary.unwrap(),
-                dictionary_hash,
+                dictionary,
+                search.dictionary_hash,
                 self,
                 cur_data,
                 max_length,
-                max_backward.wrapping_add(gap),
-                max_distance,
+                max_backward.wrapping_add(search.gap),
+                search.max_distance,
                 out,
                 false,
             );
@@ -2391,6 +2916,15 @@ fn CreateBackwardReferences<AH: AnyHasher>(
     let kMinScore: u64 = (30u64 * 8)
         .wrapping_mul(::core::mem::size_of::<u64>() as u64)
         .wrapping_add(100);
+    let search = MatchSearch {
+        dictionary,
+        dictionary_hash,
+        data: ringbuffer,
+        ring_buffer_mask: ringbuffer_mask,
+        ring_buffer_break: ringbuffer_break,
+        gap,
+        max_distance: params.dist.max_distance,
+    };
     hasher.PrepareDistanceCache(dist_cache);
     while position.wrapping_add(hasher.HashTypeLength()) < pos_end {
         let mut max_length: usize = pos_end.wrapping_sub(position);
@@ -2405,18 +2939,12 @@ fn CreateBackwardReferences<AH: AnyHasher>(
         sr.len_x_code = 0usize;
         sr.distance = 0usize;
         sr.score = kMinScore;
-        if hasher.FindLongestMatch(
-            dictionary,
-            dictionary_hash,
-            ringbuffer,
-            ringbuffer_mask,
-            ringbuffer_break,
+        if hasher.FindLongestMatchIn(
+            &search,
             dist_cache,
             position,
             max_length,
             max_distance,
-            gap,
-            params.dist.max_distance,
             &mut sr,
         ) {
             let mut delayed_backward_references_in_row: i32 = 0i32;
@@ -2440,18 +2968,12 @@ fn CreateBackwardReferences<AH: AnyHasher>(
                     sr2.distance = 0usize;
                     sr2.score = kMinScore;
                     max_distance = min(position.wrapping_add(1), max_backward_limit);
-                    let is_match_found: bool = hasher.FindLongestMatch(
-                        dictionary,
-                        dictionary_hash,
-                        ringbuffer,
-                        ringbuffer_mask,
-                        ringbuffer_break,
+                    let is_match_found: bool = hasher.FindLongestMatchIn(
+                        &search,
                         dist_cache,
                         position.wrapping_add(1),
                         max_length,
                         max_distance,
-                        gap,
-                        params.dist.max_distance,
                         &mut sr2,
                     );
                     if is_match_found && (sr2.score >= sr.score.wrapping_add(cost_diff_lazy)) {
