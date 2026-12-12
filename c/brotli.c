@@ -188,11 +188,6 @@ static Command ParseParams(Context* params) {
        contain pointers to strings"; NULL and 0-length are not forbidden. */
     size_t arg_len = arg ? strlen(arg) : 0;
 
-    if (arg_len == 0) {
-      params->not_input_indices[next_option_index++] = i;
-      continue;
-    }
-
     /* Too many options. The expected longest option list is:
        "-q 0 -w 10 -o f -D d -S b -d -f -k -n -v --", i.e. 16 items in total.
        This check is an additional guard that is never triggered, but provides
@@ -200,6 +195,11 @@ static Command ParseParams(Context* params) {
     if (next_option_index > (MAX_OPTIONS - 2)) {
       fprintf(stderr, "too many options passed\n");
       return COMMAND_INVALID;
+    }
+
+    if (arg_len == 0) {
+      params->not_input_indices[next_option_index++] = i;
+      continue;
     }
 
     /* Input file entry. */
@@ -685,7 +685,8 @@ static BROTLI_BOOL NextFile(Context* context) {
   }
 
   /* Skip option arguments. */
-  while (context->iterator == context->not_input_indices[context->ignore]) {
+  while (context->ignore < MAX_OPTIONS &&
+         context->iterator == context->not_input_indices[context->ignore]) {
     context->iterator++;
     context->ignore++;
   }
