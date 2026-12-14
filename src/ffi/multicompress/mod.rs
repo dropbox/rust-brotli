@@ -101,7 +101,10 @@ unsafe fn help_brotli_encoder_compress_single(
     if !encoder.is_finished() {
         result = false;
     }
-    *encoded_size = total_out.unwrap();
+    // multiencode.h documents *encoded_size as 0 when compression fails, so a caller
+    // that emits that many bytes never ships the part of its buffer the encoder
+    // never wrote.
+    *encoded_size = if result { total_out.unwrap() } else { 0 };
     BrotliEncoderDestroyInstance(&mut encoder);
 
     result
@@ -122,13 +125,18 @@ pub unsafe extern "C" fn BrotliEncoderCompressMulti(
     alloc_opaque_per_thread: *mut *mut c_void,
 ) -> i32 {
     if desired_num_threads == 0 {
+        *encoded_size = 0;
         return 0;
     }
     let num_threads = min(desired_num_threads, MAX_THREADS);
+    // Read the buffer size out before clearing the out-parameter: clearing it here
+    // covers every failure exit below, a caught panic included.
+    let output_capacity = *encoded_size;
+    *encoded_size = 0;
     compressor::catch_panic(|| {
         let param_values_slice = slice_from_raw_parts_or_nil(param_values, num_params);
         let input_slice = slice_from_raw_parts_or_nil(input, input_size);
-        let output_slice = slice_from_raw_parts_or_nil_mut(encoded, *encoded_size);
+        let output_slice = slice_from_raw_parts_or_nil_mut(encoded, output_capacity);
         if num_threads == 1 {
             let allocators = CAllocator {
                 alloc_func,
@@ -346,6 +354,7 @@ pub unsafe extern "C" fn BrotliEncoderCompressWorkPool(
     alloc_opaque_per_thread: *mut *mut c_void,
 ) -> i32 {
     if desired_num_threads == 0 {
+        *encoded_size = 0;
         return 0;
     }
     if work_pool.is_null() {
@@ -370,6 +379,8 @@ pub unsafe extern "C" fn BrotliEncoderCompressWorkPool(
         });
     }
     let work_pool_wrapper = UnsafeUnwindBox(work_pool);
+    let output_capacity = *encoded_size;
+    *encoded_size = 0;
     compressor::catch_panic(|| {
         let null_opaques = [core::ptr::null_mut::<c_void>(); MAX_THREADS];
         let alloc_opaque = if alloc_opaque_per_thread.is_null() {
@@ -435,7 +446,7 @@ pub unsafe extern "C" fn BrotliEncoderCompressWorkPool(
         let res = enc::compress_worker_pool(
             &params,
             &mut Owned::new(SliceRef(slice_from_raw_parts_or_nil(input, input_size))),
-            slice_from_raw_parts_or_nil_mut(encoded, *encoded_size),
+            slice_from_raw_parts_or_nil_mut(encoded, output_capacity),
             &mut alloc_array[..num_threads],
             &mut (*work_pool_wrapper.0).work_pool,
         );

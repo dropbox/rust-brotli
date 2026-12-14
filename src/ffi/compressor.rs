@@ -286,6 +286,7 @@ unsafe extern "C" fn CBrotliEncoderCompress(
     })
     .unwrap_or_else(|panic_err| {
         error_print(panic_err);
+        *encoded_size = 0;
         0
     })
 }
