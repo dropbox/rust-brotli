@@ -373,6 +373,7 @@ fn test_compress_multi_rejects_unknown_param_key() {
         )
     };
     assert_eq!(ret, 0);
+    assert_eq!(encoded_size, 0);
 }
 
 // Number of blocks a C allocator pair has handed out and not yet taken back.
@@ -480,4 +481,111 @@ fn test_compress_multi_reports_zopfli_allocation_failure() {
     assert_eq!(result, 0);
     assert_eq!(encoded_size, 0);
     assert_eq!(live.0, 0);
+}
+
+// multiencode.h documents *encoded_size as "length of compressed data written to
+// encoded_buffer, or 0 if compression fails". A C caller that emits that many bytes
+// after a failed call would otherwise ship the part of its buffer nothing wrote.
+#[test]
+fn test_compress_multi_zeroes_encoded_size_on_failure() {
+    let input = [b'a'; 64];
+    let params = [
+        BrotliEncoderParameter::BROTLI_PARAM_QUALITY,
+        BrotliEncoderParameter::BROTLI_PARAM_LGWIN,
+    ];
+    let values = [5u32, 16];
+    let mut encoded = [0u8; 256];
+
+    // Several threads: concatenating the per-thread output runs out of room.
+    let mut encoded_size = 1usize;
+    let ret = unsafe {
+        BrotliEncoderCompressMulti(
+            params.len(),
+            params.as_ptr(),
+            values.as_ptr(),
+            input.len(),
+            input.as_ptr(),
+            &mut encoded_size,
+            encoded.as_mut_ptr(),
+            4,
+            None,
+            None,
+            core::ptr::null_mut(),
+        )
+    };
+    assert_eq!(ret, 0);
+    assert_eq!(encoded_size, 0);
+
+    // One thread: the encoder runs inline and stops with a partial byte count.
+    let mut encoded_size = 1usize;
+    let ret = unsafe {
+        BrotliEncoderCompressMulti(
+            params.len(),
+            params.as_ptr(),
+            values.as_ptr(),
+            input.len(),
+            input.as_ptr(),
+            &mut encoded_size,
+            encoded.as_mut_ptr(),
+            1,
+            None,
+            None,
+            core::ptr::null_mut(),
+        )
+    };
+    assert_eq!(ret, 0);
+    assert_eq!(encoded_size, 0);
+
+    // A zero thread count is rejected before any work starts.
+    let mut encoded_size = encoded.len();
+    let ret = unsafe {
+        BrotliEncoderCompressMulti(
+            params.len(),
+            params.as_ptr(),
+            values.as_ptr(),
+            input.len(),
+            input.as_ptr(),
+            &mut encoded_size,
+            encoded.as_mut_ptr(),
+            0,
+            None,
+            None,
+            core::ptr::null_mut(),
+        )
+    };
+    assert_eq!(ret, 0);
+    assert_eq!(encoded_size, 0);
+}
+
+#[test]
+fn test_compress_work_pool_zeroes_encoded_size_on_failure() {
+    let input = [b'a'; 64];
+    let params = [
+        BrotliEncoderParameter::BROTLI_PARAM_QUALITY,
+        BrotliEncoderParameter::BROTLI_PARAM_LGWIN,
+    ];
+    let values = [5u32, 16];
+    let mut encoded = [0u8; 256];
+    let mut encoded_size = 1usize;
+    let ret = unsafe {
+        let wp = BrotliEncoderCreateWorkPool(8, None, None, core::ptr::null_mut());
+        let inner_ret = BrotliEncoderCompressWorkPool(
+            wp,
+            params.len(),
+            params.as_ptr(),
+            values.as_ptr(),
+            input.len(),
+            input.as_ptr(),
+            &mut encoded_size,
+            encoded.as_mut_ptr(),
+            4,
+            None,
+            None,
+            core::ptr::null_mut(),
+        );
+        BrotliEncoderDestroyWorkPool(wp);
+        inner_ret
+    };
+    assert_eq!(ret, 0);
+    assert_eq!(encoded_size, 0);
 }
