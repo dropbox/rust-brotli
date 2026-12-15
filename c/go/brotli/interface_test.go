@@ -16,6 +16,11 @@ var options = CompressionOptions{
 	Magic:      true,
 }
 
+/// The version of the metadata being written that consists of a magic,
+/// some bits indicating if the file is catable, 1 byte header version (this)
+/// and then the size of the file
+const HeaderMetadataVersionNumber = 1
+
 func TestCompressWriter(t *testing.T) {
 	helpTestCompressWriter(t, false)
 }
@@ -62,7 +67,7 @@ func helpTestCompressWriter(t *testing.T, multi bool) {
 	if err != nil {
 		panic(err)
 	}
-	if version != byte(BrotliEncoderVersion()&0xff) {
+	if version != HeaderMetadataVersionNumber {
 		panic(version)
 	}
 	if size != uint64(len(data)) {
@@ -400,7 +405,7 @@ func helpTestCompressReader(t *testing.T, multi bool) {
 	if err != nil {
 		panic(err)
 	}
-	if version != byte(BrotliEncoderVersion()&0xff) {
+	if version != HeaderMetadataVersionNumber {
 		panic(version)
 	}
 	if multi && size != uint64(len(data)) {
@@ -454,7 +459,7 @@ func helpTestCompressReaderClose(t *testing.T, multi bool) {
 	if err != nil {
 		panic(err)
 	}
-	if version != byte(BrotliEncoderVersion()&0xff) {
+	if version != HeaderMetadataVersionNumber {
 		panic(version)
 	}
 	if multi && size != uint64(len(data)) {

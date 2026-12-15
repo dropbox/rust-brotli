@@ -741,7 +741,7 @@ func NewBroccoliConcatReader(upstreams ...io.Reader) *BroccoliConcatReader {
 }
 
 func (mself *BroccoliConcatReader) populateBuffer() error {
-	for len(mself.upstreams) != 0 && mself.upstreams[0] != nil && mself.validStart == mself.validEnd && len(mself.upstreams) != 0 {
+	for len(mself.upstreams) != 0 && mself.upstreams[0] != nil && mself.validStart == mself.validEnd {
 		var err error
 		mself.validEnd, err = mself.upstreams[0].Read(mself.buffer[:])
 		mself.validStart = 0
