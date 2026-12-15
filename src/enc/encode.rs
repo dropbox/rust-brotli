@@ -551,13 +551,19 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
     }
 }
 
-fn RingBufferFree<AllocU8: alloc::Allocator<u8>>(m: &mut AllocU8, rb: &mut RingBuffer<AllocU8>) {
-    m.free_cell(core::mem::take(&mut rb.data_mo));
+fn RingBufferFree<AllocU8: BrotliAlloc>(m: &mut AllocU8, rb: &mut RingBuffer<AllocU8>) {
+    m.free_ring(core::mem::take(&mut rb.data_mo));
 }
-fn DestroyHasher<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>>(
-    m16: &mut Alloc,
-    handle: &mut UnionHasher<Alloc>,
-) {
+fn DestroyHasher<Alloc: BrotliAlloc>(m16: &mut Alloc, handle: &mut UnionHasher<Alloc>) {
+    // An `AdvHasher`'s bucket table goes back through `free_u32_table`; `free` then finds
+    // it already taken.
+    match handle {
+        UnionHasher::H5(hasher) => m16.free_u32_table(core::mem::take(&mut hasher.buckets)),
+        UnionHasher::H5q5(hasher) => m16.free_u32_table(core::mem::take(&mut hasher.buckets)),
+        UnionHasher::H5q7(hasher) => m16.free_u32_table(core::mem::take(&mut hasher.buckets)),
+        UnionHasher::H6(hasher) => m16.free_u32_table(core::mem::take(&mut hasher.buckets)),
+        _ => {}
+    }
     handle.free(m16);
 }
 /*
@@ -597,10 +603,7 @@ m16: &mut AllocU16, m32:&mut AllocU32, handle: &mut UnionHasher<AllocU16, AllocU
 impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
     fn cleanup(&mut self) {
         <Alloc as Allocator<u8>>::free_cell(&mut self.m8, core::mem::take(&mut self.storage_));
-        <Alloc as Allocator<Command>>::free_cell(
-            &mut self.m8,
-            core::mem::take(&mut self.commands_),
-        );
+        self.m8.free_commands(core::mem::take(&mut self.commands_));
         RingBufferFree(&mut self.m8, &mut self.ringbuffer_);
         DestroyHasher(&mut self.m8, &mut self.hasher_);
         <Alloc as Allocator<i32>>::free_cell(&mut self.m8, core::mem::take(&mut self.large_table_));
@@ -794,7 +797,7 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
     }
 }
 
-fn try_init_ring_buffer<AllocU8: alloc::Allocator<u8>>(
+fn try_init_ring_buffer<AllocU8: BrotliAlloc>(
     m: &mut AllocU8,
     buflen: u32,
     rb: &mut RingBuffer<AllocU8>,
@@ -802,12 +805,12 @@ fn try_init_ring_buffer<AllocU8: alloc::Allocator<u8>>(
     static kSlackForEightByteHashingEverywhere: usize = 7usize;
     let allocation_size =
         ((2u32).wrapping_add(buflen) as usize).wrapping_add(kSlackForEightByteHashingEverywhere);
-    let mut new_data = try_alloc_cell(m, allocation_size)?;
+    let mut new_data = m.alloc_ring(allocation_size)?;
     if !rb.data_mo.slice().is_empty() {
         let lim: usize = ((2u32).wrapping_add(rb.cur_size_) as usize)
             .wrapping_add(kSlackForEightByteHashingEverywhere);
         new_data.slice_mut()[..lim].clone_from_slice(&rb.data_mo.slice()[..lim]);
-        m.free_cell(core::mem::take(&mut rb.data_mo));
+        m.free_ring(core::mem::take(&mut rb.data_mo));
     }
     let _ = core::mem::replace(&mut rb.data_mo, new_data);
     rb.cur_size_ = buflen;
@@ -837,7 +840,7 @@ fn RingBufferWriteTail<AllocU8: alloc::Allocator<u8>>(
     }
 }
 
-fn try_write_ring_buffer<AllocU8: alloc::Allocator<u8>>(
+fn try_write_ring_buffer<AllocU8: BrotliAlloc>(
     m: &mut AllocU8,
     bytes: &[u8],
     n: usize,
@@ -1081,7 +1084,7 @@ fn try_initialize_h9<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>>(
     })
 }
 
-fn try_allocate_advanced_hasher_tables<Alloc: Allocator<u16> + Allocator<u32>>(
+fn try_allocate_advanced_hasher_tables<Alloc: BrotliAlloc>(
     alloc: &mut Alloc,
     bucket_size: usize,
     block_size: usize,
@@ -1092,17 +1095,17 @@ fn try_allocate_advanced_hasher_tables<Alloc: Allocator<u16> + Allocator<u32>>(
     ),
     AllocError,
 > {
-    let buckets = try_alloc_cell::<u32, _>(alloc, bucket_size * block_size)?;
+    let buckets = alloc.alloc_u32_table(bucket_size * block_size)?;
     match try_alloc_cell::<u16, _>(alloc, bucket_size) {
         Ok(num) => Ok((buckets, num)),
         Err(AllocError) => {
-            <Alloc as Allocator<u32>>::free_cell(alloc, buckets);
+            alloc.free_u32_table(buckets);
             Err(AllocError)
         }
     }
 }
 
-fn try_initialize_h5<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>>(
+fn try_initialize_h5<Alloc: BrotliAlloc>(
     alloc: &mut Alloc,
     params: &BrotliEncoderParams,
 ) -> Result<UnionHasher<Alloc>, AllocError> {
@@ -1161,7 +1164,7 @@ fn try_initialize_h5<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>>(
         },
     }))
 }
-fn try_initialize_h6<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>>(
+fn try_initialize_h6<Alloc: BrotliAlloc>(
     alloc: &mut Alloc,
     params: &BrotliEncoderParams,
 ) -> Result<UnionHasher<Alloc>, AllocError> {
@@ -1189,7 +1192,7 @@ fn try_initialize_h6<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>>(
     }))
 }
 
-fn BrotliMakeHasher<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>>(
+fn BrotliMakeHasher<Alloc: BrotliAlloc>(
     m: &mut Alloc,
     params: &BrotliEncoderParams,
     ringbuffer_break: Option<core::num::NonZeroUsize>,
@@ -1215,7 +1218,7 @@ fn HasherReset<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>>(t: &mut Uni
     };
 }
 
-pub(crate) fn hasher_setup<Alloc: Allocator<u16> + Allocator<u32>>(
+pub(crate) fn hasher_setup<Alloc: BrotliAlloc>(
     m16: &mut Alloc,
     handle: &mut UnionHasher<Alloc>,
     params: &mut BrotliEncoderParams,
@@ -1254,7 +1257,7 @@ pub(crate) fn hasher_setup<Alloc: Allocator<u16> + Allocator<u32>>(
     true
 }
 
-fn HasherPrependCustomDictionary<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>>(
+fn HasherPrependCustomDictionary<Alloc: BrotliAlloc>(
     m: &mut Alloc,
     handle: &mut UnionHasher<Alloc>,
     params: &mut BrotliEncoderParams,
@@ -1407,7 +1410,7 @@ pub fn BrotliEncoderMaxCompressedSize(input_size: usize) -> usize {
     }
 }
 
-fn InitOrStitchToPreviousBlock<Alloc: alloc::Allocator<u16> + alloc::Allocator<u32>>(
+fn InitOrStitchToPreviousBlock<Alloc: BrotliAlloc>(
     m: &mut Alloc,
     handle: &mut UnionHasher<Alloc>,
     data: &[u8],
@@ -2603,23 +2606,20 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
                 .wrapping_add(1);
             if newsize > self.cmd_alloc_size_ {
                 newsize = newsize.wrapping_add(bytes.wrapping_div(4).wrapping_add(16) as usize);
-                let mut new_commands = match try_alloc_cell::<Command, _>(&mut self.m8, newsize) {
+                let mut new_commands = match self.m8.alloc_commands(newsize) {
                     Ok(commands) => commands,
                     Err(AllocError) => {
                         self.allocation_failed = true;
                         return false;
                     }
                 };
+                self.cmd_alloc_size_ = new_commands.slice().len();
                 if !self.commands_.slice().is_empty() {
                     new_commands.slice_mut()[..self.num_commands_]
                         .clone_from_slice(&self.commands_.slice()[..self.num_commands_]);
-                    <Alloc as Allocator<Command>>::free_cell(
-                        &mut self.m8,
-                        core::mem::take(&mut self.commands_),
-                    );
+                    self.m8.free_commands(core::mem::take(&mut self.commands_));
                 }
                 self.commands_ = new_commands;
-                self.cmd_alloc_size_ = newsize;
             }
         }
         if !InitOrStitchToPreviousBlock(

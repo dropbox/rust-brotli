@@ -798,19 +798,21 @@ static kBlockLengthPrefixCode: [PrefixCodeRange; BROTLI_NUM_BLOCK_LEN_SYMBOLS] =
 ];
 
 fn BrotliWriteBits(n_bits: u8, bits: u64, pos: &mut usize, array: &mut [u8]) {
+    write_bits(n_bits, bits, pos, array)
+}
+
+/// `BrotliWriteBits`, inlined into its caller: for the per-symbol writes of a meta-block's
+/// commands, literals and distances. The eight bytes are taken
+/// as one checked slice, so a write costs one bounds test.
+#[inline(always)]
+fn write_bits(n_bits: u8, bits: u64, pos: &mut usize, array: &mut [u8]) {
     assert_eq!(bits >> n_bits, 0);
     assert!(n_bits <= 56);
     let ptr_offset: usize = ((*pos >> 3) as u32) as usize;
-    let mut v = array[ptr_offset] as u64;
-    v |= bits << ((*pos) as u64 & 7);
-    array[ptr_offset + 7] = (v >> 56) as u8;
-    array[ptr_offset + 6] = ((v >> 48) & 0xff) as u8;
-    array[ptr_offset + 5] = ((v >> 40) & 0xff) as u8;
-    array[ptr_offset + 4] = ((v >> 32) & 0xff) as u8;
-    array[ptr_offset + 3] = ((v >> 24) & 0xff) as u8;
-    array[ptr_offset + 2] = ((v >> 16) & 0xff) as u8;
-    array[ptr_offset + 1] = ((v >> 8) & 0xff) as u8;
-    array[ptr_offset] = (v & 0xff) as u8;
+    let cell: &mut [u8; 8] =
+        core::convert::TryFrom::try_from(&mut array[ptr_offset..ptr_offset + 8]).unwrap();
+    let v = cell[0] as u64 | (bits << ((*pos) as u64 & 7));
+    *cell = v.to_le_bytes();
     *pos += n_bits as usize
 }
 
@@ -1969,6 +1971,7 @@ impl<Alloc: Allocator<u8> + Allocator<u16>> BlockEncoder<'_, Alloc> {
         Ok(())
     }
 
+    #[inline(always)]
     fn store_symbol(&mut self, symbol: usize, storage_ix: &mut usize, storage: &mut [u8]) {
         if self.block_len_ == 0usize {
             let block_ix: usize = {
@@ -1991,7 +1994,7 @@ impl<Alloc: Allocator<u8> + Allocator<u16>> BlockEncoder<'_, Alloc> {
         self.block_len_ = self.block_len_.wrapping_sub(1);
         {
             let ix: usize = self.entropy_ix_.wrapping_add(symbol);
-            BrotliWriteBits(
+            write_bits(
                 self.depths_.slice()[ix],
                 self.bits_.slice()[ix] as (u64),
                 storage_ix,
@@ -2025,6 +2028,7 @@ fn GetCopyExtra(copycode: u16) -> u32 {
     kCopyExtra[copycode as usize]
 }
 
+#[inline(always)]
 fn StoreCommandExtra(cmd: &Command, storage_ix: &mut usize, storage: &mut [u8]) {
     let copylen_code = cmd.copy_len_code();
     let inscode: u16 = GetInsertLengthCode(cmd.insert_len_ as usize);
@@ -2033,7 +2037,7 @@ fn StoreCommandExtra(cmd: &Command, storage_ix: &mut usize, storage: &mut [u8]) 
     let insextraval: u64 = cmd.insert_len_.wrapping_sub(GetInsertBase(inscode)) as (u64);
     let copyextraval: u64 = copylen_code.wrapping_sub(GetCopyBase(copycode)) as (u64);
     let bits: u64 = copyextraval << insnumextra | insextraval;
-    BrotliWriteBits(
+    write_bits(
         insnumextra.wrapping_add(GetCopyExtra(copycode)) as u8,
         bits,
         storage_ix,
@@ -2058,6 +2062,7 @@ fn Context(p1: u8, p2: u8, mode: ContextType) -> u8 {
 }
 
 impl<Alloc: Allocator<u8> + Allocator<u16>> BlockEncoder<'_, Alloc> {
+    #[inline]
     fn store_symbol_with_context(
         &mut self,
         symbol: usize,
@@ -2091,7 +2096,7 @@ impl<Alloc: Allocator<u8> + Allocator<u16>> BlockEncoder<'_, Alloc> {
             let ix: usize = histo_ix
                 .wrapping_mul(self.histogram_length_)
                 .wrapping_add(symbol);
-            BrotliWriteBits(
+            write_bits(
                 self.depths_.slice()[ix],
                 self.bits_.slice()[ix] as (u64),
                 storage_ix,
@@ -2989,7 +2994,37 @@ pub fn BrotliWriteMetadataMetaBlock(
 
 #[cfg(test)]
 mod test {
-    use crate::enc::brotli_bit_stream::{encode_base_128, MAX_SIZE_ENCODING};
+    use crate::enc::brotli_bit_stream::{encode_base_128, BrotliWriteBits, MAX_SIZE_ENCODING};
+
+    #[test]
+    fn test_write_bits_matches_bit_by_bit() {
+        // Codes of 0 to 56 bits from a fixed LCG, written by BrotliWriteBits and one bit
+        // at a time; the bytes must agree, including the zero bits ahead of the position.
+        let mut storage = [0u8; 4096];
+        let mut expected = [0u8; 4096];
+        let (mut pos, mut expected_pos) = (0usize, 0usize);
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        while pos + 64 < storage.len() * 8 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let n_bits = (seed >> 58) as u8 % 57;
+            let bits = if n_bits == 0 {
+                0
+            } else {
+                (seed ^ (seed >> 29)) & (u64::MAX >> (64 - n_bits))
+            };
+            BrotliWriteBits(n_bits, bits, &mut pos, &mut storage);
+            for i in 0..n_bits {
+                if (bits >> i) & 1 != 0 {
+                    expected[expected_pos >> 3] |= 1 << (expected_pos & 7);
+                }
+                expected_pos += 1;
+            }
+            assert_eq!(pos, expected_pos);
+            assert_eq!(&storage[..(pos >> 3) + 8], &expected[..(pos >> 3) + 8]);
+        }
+    }
 
     #[test]
     fn test_encode_base_128() {
