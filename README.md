@@ -3,6 +3,49 @@
 [![crates.io](https://img.shields.io/crates/v/brotli.svg)](https://crates.io/crates/brotli)
 [![Build Status](https://travis-ci.org/dropbox/rust-brotli.svg?branch=master)](https://travis-ci.org/dropbox/rust-brotli)
 
+# What's new in 9.1.6
+
+## Encoder performance and memory use
+
+* At qualities 5 through 8, the encoder searches for matches faster by
+  checking ring buffer bounds once for a group of candidates whenever
+  possible. Candidates near a boundary still get individual checks.
+* The encoder now writes bits with one checked eight-byte store, reducing
+  the work needed to encode each symbol.
+* Finishing an empty stream with the default framing skips allocation of
+  the match finder. At quality 9, this saves 32 MiB.
+* Fixed `BrotliEncoderStateStruct::write_data` to return the buffer that
+  contains the encoded bytes, including when an empty stream finishes in
+  the encoder's small internal buffer.
+
+## C API and command-line tools
+
+* `BrotliEncoderCompressStream` leaves `*total_out` unchanged when a call
+  produces no output, including a repeated `FINISH` after the stream ends.
+* `BrotliEncoderCompressMulti` and `BrotliEncoderCompressWorkPool` now set
+  `*encoded_size` to zero on failure. `BrotliEncoderCompress` also clears
+  it when it catches a panic.
+* Fixed out-of-bounds accesses in the C command-line tool when handling
+  empty arguments or skipping options at the option limit.
+* The C multithreaded compression example now tracks the actual capacity
+  of its byte buffer, preventing out-of-bounds reads and writes when
+  appending after a resize.
+
+## Magic number headers and language bindings
+
+* Magic number headers now record the encoder's Cargo package version. The
+  major version occupies one byte after the magic bytes. The uncompressed
+  size hint, minor version, and patch version follow as base-128 varints.
+  The Go and Python header readers also accept legacy headers, treating
+  absent minor and patch components as zero.
+* Go's `BrotliParseHeader` now returns `major, minor, patch, size, err`.
+  It rejects malformed header lengths and overflowing size hints that
+  could previously cause a panic or return an incorrect size.
+* Python's `BrotliParseHeader` still returns `(version, size)` on success.
+  The version is now a packed integer like `BrotliEncoderVersion()`, with
+  `.major`, `.minor`, and `.patch` properties. Use `version.major` for
+  comparisons that previously used the single version byte.
+
 # What's new in 9.1.5
 
 * Fixed undefined behavior when C callers pass unrecognized enum values to the

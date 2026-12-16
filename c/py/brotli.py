@@ -51,13 +51,31 @@ _BrotliEncoderVersion.restype = c_uint32
 _BrotliDecoderVersion = brotli_library.BrotliDecoderVersion
 _BrotliDecoderVersion.restype = c_uint32
 
+
+class BrotliVersion(int):
+    """Packed Brotli version with 8 major, 12 minor and 12 patch bits."""
+    __slots__ = ()
+
+    @property
+    def major(self):
+        return self >> 24
+
+    @property
+    def minor(self):
+        return (self >> 12) & 0xfff
+
+    @property
+    def patch(self):
+        return self & 0xfff
+
+
 def BrotliEncoderVersion():
-    # type: () -> int
-    return _BrotliEncoderVersion()
+    # type: () -> BrotliVersion
+    return BrotliVersion(_BrotliEncoderVersion())
 
 def BrotliDecoderVersion():
-    # type: () -> int
-    return _BrotliDecoderVersion()
+    # type: () -> BrotliVersion
+    return BrotliVersion(_BrotliDecoderVersion())
 
 BROTLI_DECODER_RESULT_ERROR = 0
 BROTLI_DECODER_RESULT_SUCCESS = 1
@@ -87,7 +105,7 @@ def BrotliEncoderCompressWorkPool(
     index = 0
     options_keys = OptionsKeysArrayDecl()
     options_values = OptionsValuesArrayDecl()
-    for k, v in compression_options_map.iteritems():
+    for k, v in compression_options_map.items():
         options_keys[index] = c_uint(k)
         options_values[index] = c_uint32(v)
         index += 1
@@ -163,7 +181,7 @@ def BrotliCompress(
     index = 0
     options_keys = OptionsKeysArrayDecl()
     options_values = OptionsValuesArrayDecl()
-    for k, v in compression_options_map.iteritems():
+    for k, v in compression_options_map.items():
         options_keys[index] = c_uint(k)
         options_values[index] = c_uint32(v)
         index += 1
@@ -194,11 +212,32 @@ def BrotliCompress(
                                         + " threads")
     return bytearray(encoded[:encoded_size.value])
 
+def _read_header_varint(data, offset, bits):
+    end = min(len(data), offset + (bits + 6) // 7)
+    value = 0
+    for index in range(offset, end):
+        byte = data[index]
+        value |= (byte & 0x7f) << (7 * (index - offset))
+        if byte < 0x80:
+            if value < (1 << bits):
+                return value, index + 1
+            break
+    raise ValueError("Invalid header varint")
+
+
 def BrotliParseHeader(raw_data):
-    """ returns None or the version and size of the file """
-    data = [ord(x) for x in raw_data[:min(len(raw_data), 16)]]
+    """Return (BrotliVersion, size hint) or None for an invalid header.
+
+    The version is a packed integer. Legacy headers supply only the major
+    byte, so their minor and patch fields default to zero.
+    """
+    # Four framing bytes, four magic/major bytes, and three varints.
+    prefix = raw_data[:22]
+    if isinstance(prefix, type(u'')):
+        prefix = prefix.encode('latin1')
+    data = bytearray(prefix)
     if len(data) < 4:
-	return None
+        return None
     hdr = data[0] + data[1] * 256 + data[2] * 65536 + data[3] * 65536 * 256
     if hdr&1 == 0:
         bits = 1
@@ -228,19 +267,23 @@ def BrotliParseHeader(raw_data):
     num_raw_header_bytes = 1 + (hdr & 0xff)
     bits += 8
     byte_offset = ((bits + 7) // 8)
-    if len(data) < byte_offset + num_raw_header_bytes:
+    if not 5 <= num_raw_header_bytes <= 18 or len(data) < byte_offset + num_raw_header_bytes:
         return None
-    if data[byte_offset] != 0xe1 or data[byte_offset+1] != 0x97 or data[byte_offset+2] != 0x81:
+    if data[byte_offset] != 0xe1 or data[byte_offset+1] != 0x97 or data[byte_offset+2] not in (0x80, 0x81, 0x82):
         return None
-    version = data[byte_offset + 3]
-    size_le = data[byte_offset + 4:byte_offset + num_raw_header_bytes]
-    total_size = 0
-    for	index in range(len(size_le)):
-	total_size += (size_le[index] & 0x7f) << (7 * index)
-        if not (size_le[index] & 0x80):
-            break
-    return (version, total_size)
-
+    major = data[byte_offset + 3]
+    fields = data[byte_offset + 4:byte_offset + num_raw_header_bytes]
+    minor = patch = 0
+    try:
+        size, offset = _read_header_varint(fields, 0, 64)
+        if offset < len(fields):
+            minor, offset = _read_header_varint(fields, offset, 12)
+            patch, offset = _read_header_varint(fields, offset, 12)
+    except ValueError:
+        return None
+    if offset != len(fields):
+        return None
+    return BrotliVersion((major << 24) | (minor << 12) | patch), size
 
 
 ######################### CONSTANTS ###############################

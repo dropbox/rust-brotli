@@ -1,5 +1,5 @@
 def make_test_data(bufsize):
-	poem = b"""Once upon a midnight dreary, while I pondered, weak and weary,
+    poem = b"""Once upon a midnight dreary, while I pondered, weak and weary,
 Over many a quaint and curious volume of forgotten lore-
     While I nodded, nearly napping, suddenly there came a tapping,
 As of some one gently rapping, rapping at my chamber door.
@@ -124,8 +124,9 @@ On the pallid bust of Pallas just above my chamber door;
     And the lamp-light o'er him streaming throws his shadow on the floor;
 And my soul from out that shadow that lies floating on the floor
             Shall be lifted-nevermore!"""
-	ret = []
-        for index in range(0, bufsize, len(poem)):
-            ret.append(''.join(chr((ord(x) + index)&255) for x in poem))
-	return ''.join(ret)[:bufsize]
+    poem_bytes = bytearray(poem)
+    ret = bytearray()
+    for index in range(0, bufsize, len(poem_bytes)):
+        ret.extend((x + index) & 255 for x in poem_bytes)
+    return ret[:bufsize]
 

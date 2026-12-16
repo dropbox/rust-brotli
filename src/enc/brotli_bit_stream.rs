@@ -21,6 +21,7 @@ use super::constants::{
     BROTLI_NUM_COMMAND_SYMBOLS, BROTLI_NUM_HISTOGRAM_DISTANCE_SYMBOLS, BROTLI_NUM_LITERAL_SYMBOLS,
 };
 use super::context_map_entropy::{speed_to_tuple, ContextMapEntropy, SpeedAndMax};
+use super::encode::CARGO_PACKAGE_VERSION;
 use super::entropy_encode::{
     BrotliConvertBitDepthsToSymbols, BrotliCreateHuffmanTree, BrotliSetDepth,
     BrotliWriteHuffmanTree, HuffmanComparator, HuffmanTree, SortHuffmanTreeItems,
@@ -2973,8 +2974,17 @@ pub fn BrotliWriteMetadataMetaBlock(
     BrotliWriteBits(1u8, 0u64, storage_ix, storage); // reserved
     BrotliWriteBits(2u8, 1u64, storage_ix, storage); // num bytes for length of magic number header
     let (size_hint_count, size_hint_b128) = encode_base_128(params.size_hint as u64);
+    let (minor_count, minor_b128) =
+        encode_base_128(u64::from((CARGO_PACKAGE_VERSION >> 12) & 0xfff));
+    let (patch_count, patch_b128) = encode_base_128(u64::from(CARGO_PACKAGE_VERSION & 0xfff));
 
-    BrotliWriteBits(8u8, 3 + size_hint_count as u64, storage_ix, storage); // 1 byte of data: writing 12 for the magic number header
+    // The metadata length field stores the payload length minus one.
+    BrotliWriteBits(
+        8u8,
+        (3 + size_hint_count + minor_count + patch_count) as u64,
+        storage_ix,
+        storage,
+    );
     JumpToByteBoundary(storage_ix, storage);
     let magic_number: [u8; 3] = if params.catable && !params.use_dictionary {
         [0xe1, 0x97, 0x81]
@@ -2987,8 +2997,14 @@ pub fn BrotliWriteMetadataMetaBlock(
         BrotliWriteBits(8u8, u64::from(*magic), storage_ix, storage);
     }
     BrotliWriteBits(8u8, u64::from(VERSION), storage_ix, storage);
-    for sh in size_hint_b128[..size_hint_count].iter() {
-        BrotliWriteBits(8u8, u64::from(*sh), storage_ix, storage);
+    for bytes in &[
+        &size_hint_b128[..size_hint_count],
+        &minor_b128[..minor_count],
+        &patch_b128[..patch_count],
+    ] {
+        for &byte in bytes.iter() {
+            BrotliWriteBits(8u8, u64::from(byte), storage_ix, storage);
+        }
     }
 }
 

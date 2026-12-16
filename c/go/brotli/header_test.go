@@ -26,7 +26,7 @@ func TestParseHeaderRejectsHeadersThatLieAboutTheirLength(t *testing.T) {
 		magicNumberHeader(13, 0xe1, 0x97, 0x81, 0x01,
 			0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f),
 	} {
-		if _, _, err := BrotliParseHeader(data); err == nil {
+		if _, _, _, _, err := BrotliParseHeader(data); err == nil {
 			t.Errorf("accepted malformed header %x", data)
 		}
 	}
@@ -46,14 +46,24 @@ func TestParseHeaderReadsEverySizeEncoding(t *testing.T) {
 	} {
 		payload := append([]byte{0xe1, 0x97, 0x81, 0x01}, testCase.sizeBytes...)
 		data := magicNumberHeader(byte(3+len(testCase.sizeBytes)), payload...)
-		version, size, err := BrotliParseHeader(data)
+		major, minor, patch, size, err := BrotliParseHeader(data)
 		if err != nil {
 			t.Errorf("rejected header %x: %v", data, err)
 			continue
 		}
-		if version != 0x01 || size != testCase.size {
-			t.Errorf("header %x parsed as version %d size %d, want version 1 size %d",
-				data, version, size, testCase.size)
+		if major != 1 || minor != 0 || patch != 0 || size != testCase.size {
+			t.Errorf("header %x parsed as version %d.%d.%d size %d, want version 1.0.0 size %d",
+				data, major, minor, patch, size, testCase.size)
 		}
+	}
+}
+
+func TestParseHeaderReadsSizeBeforeSemverSuffix(t *testing.T) {
+	data := magicNumberHeader(17, 0xe1, 0x97, 0x81, 0x09,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
+		0xff, 0x1f, 0x80, 0x01)
+	major, minor, patch, size, err := BrotliParseHeader(data)
+	if err != nil || major != 9 || minor != 4095 || patch != 128 || size != ^uint64(0) {
+		t.Fatalf("parsed header as %d.%d.%d, size %d, error %v", major, minor, patch, size, err)
 	}
 }

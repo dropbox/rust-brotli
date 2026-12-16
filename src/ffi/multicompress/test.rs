@@ -47,8 +47,7 @@ fn test_compress_workpool() {
     ];
     let values = [11u32, 16, 91, 0, 0, 0];
     let mut encoded_size = BrotliEncoderMaxCompressedSizeMulti(input.len(), 4);
-    let mut encoded_backing = [0u8; 145];
-    let encoded = &mut encoded_backing[..encoded_size];
+    let mut encoded = vec![0u8; encoded_size];
     let ret = unsafe {
         let wp = BrotliEncoderCreateWorkPool(8, None, None, core::ptr::null_mut());
         let inner_ret = BrotliEncoderCompressWorkPool(
@@ -255,10 +254,8 @@ fn test_compress_empty_multi_raw_one_thread() {
     ];
     let values = [10u32, 1, 1, 1, 1];
     let mut encoded_size = BrotliEncoderMaxCompressedSizeMulti(input.len(), 1);
-    let mut encoded_backing = [0u8; 25];
-    let encoded = &mut encoded_backing[..encoded_size];
+    let mut encoded = vec![0u8; encoded_size];
     assert_eq!(params.len(), 5);
-    assert_eq!(encoded_size, 25);
     let ret = unsafe {
         BrotliEncoderCompressMulti(
             params.len(),

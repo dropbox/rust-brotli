@@ -1384,7 +1384,8 @@ pub fn BrotliEncoderMaxCompressedSizeMulti(input_size: usize, num_threads: usize
 }
 
 pub fn BrotliEncoderMaxCompressedSize(input_size: usize) -> usize {
-    let magic_size = 16usize;
+    // Up to four framing bytes, four magic/major bytes, and three varints.
+    let magic_size = 4 + 4 + 10 + 2 + 2;
     let num_large_blocks: usize = input_size >> 14;
     let tail: usize = input_size.wrapping_sub(num_large_blocks << 24);
     let tail_overhead: usize = (if tail > (1i32 << 20) as usize {
@@ -3283,7 +3284,7 @@ impl<Alloc: BrotliAlloc> BrotliEncoderStateStruct<Alloc> {
     }
 }
 
-const BROTLI_ENCODER_VERSION: u32 = 0x0900_1005;
+const BROTLI_ENCODER_VERSION: u32 = 0x0900_1006;
 
 // Older compilers, including the 1.59 MSRV, miss the use in the `const _` check below.
 #[allow(dead_code)]
@@ -3302,7 +3303,6 @@ const fn parse_version_component(component: &str) -> u32 {
     value
 }
 
-#[allow(dead_code)]
 const fn cargo_package_version() -> u32 {
     let major = parse_version_component(env!("CARGO_PKG_VERSION_MAJOR"));
     let minor = parse_version_component(env!("CARGO_PKG_VERSION_MINOR"));
@@ -3313,8 +3313,10 @@ const fn cargo_package_version() -> u32 {
     (major << 24) | (minor << 12) | patch
 }
 
+pub(crate) const CARGO_PACKAGE_VERSION: u32 = cargo_package_version();
+
 // Cargo verifies a package build before publishing, including this check.
-const _: () = if BROTLI_ENCODER_VERSION != cargo_package_version() {
+const _: () = if BROTLI_ENCODER_VERSION != CARGO_PACKAGE_VERSION {
     panic!("update BROTLI_ENCODER_VERSION to match Cargo.toml before publishing");
 };
 

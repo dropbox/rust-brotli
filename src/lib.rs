@@ -67,7 +67,8 @@ pub use crate::enc::{interface, BrotliCompressCustomIo, BrotliCompressCustomIoCu
 #[cfg(feature = "std")]
 pub use crate::enc::{BrotliCompress, BrotliCompressCustomAlloc};
 
-pub const VERSION: u8 = 1;
+/// Major version of this crate and the version byte in its magic number headers.
+pub const VERSION: u8 = (enc::encode::CARGO_PACKAGE_VERSION >> 24) as u8;
 
 // interface
 // pub fn BrotliDecompressStream(mut available_in: &mut usize,
