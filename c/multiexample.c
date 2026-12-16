@@ -71,7 +71,7 @@ int32_t compress(const unsigned char *data, size_t len, struct VecU8 *ret_buffer
         &out_len,
         ret_buffer->data,
         num_threads,
-        custom_malloc, custom_free, custom_malloc ? custom_alloc_opaque : NULL);
+        custom_malloc, custom_free, custom_malloc ? opaque_per_thread : NULL);
         
     BrotliEncoderDestroyWorkPool(work_pool);
     trunc_vec_u8(ret_buffer, out_len);
@@ -122,7 +122,7 @@ int32_t compress_immediate_thread_spawn(const unsigned char *data, size_t len, s
         &out_len,
         ret_buffer->data,
         num_threads,
-        custom_malloc, custom_free, custom_malloc ? custom_alloc_opaque : NULL);
+        custom_malloc, custom_free, custom_malloc ? opaque_per_thread : NULL);
 
     trunc_vec_u8(ret_buffer, out_len);
     return ret;
