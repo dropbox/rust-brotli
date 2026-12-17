@@ -630,6 +630,9 @@ fn check_large_window_ok() -> bool {
 
 pub fn SanitizeParams(params: &mut BrotliEncoderParams) {
     params.quality = min(11i32, max(0i32, params.quality));
+    if params.quality <= 2 {
+        params.large_window = false;
+    }
     if params.lgwin < 10i32 {
         params.lgwin = 10i32;
     } else if params.lgwin > 24i32 {
@@ -3550,5 +3553,24 @@ mod test {
         assert!(s.is_finished());
         assert_eq!(&output[..out_offset], &[0x3b]);
         assert!(matches!(s.hasher_, super::UnionHasher::Uninit));
+    }
+
+    #[test]
+    fn test_large_window_is_ignored_at_quality_0_to_2() {
+        let input = &include_bytes!("../../testdata/alice29.txt")[..];
+        let compress = |quality, large_window, lgwin| {
+            let params = super::BrotliEncoderParams {
+                quality,
+                large_window,
+                lgwin,
+                ..Default::default()
+            };
+            let mut output = std::vec::Vec::<u8>::new();
+            crate::BrotliCompress(&mut &input[..], &mut output, &params).unwrap();
+            output
+        };
+        for quality in 0..=2 {
+            assert_eq!(compress(quality, true, 26), compress(quality, false, 24));
+        }
     }
 }
