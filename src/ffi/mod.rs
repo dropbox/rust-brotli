@@ -3,3 +3,4 @@ pub mod broccoli;
 pub mod compressor;
 pub mod decompressor;
 pub mod multicompress;
+mod raw_slice;
