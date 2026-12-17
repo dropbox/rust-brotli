@@ -205,7 +205,9 @@ mod recycle {
         .ok()?
     }
 
-    /// Keeps `buffer` for a later `take` when it is in the size range and the pool has room.
+    /// Keeps `buffer` for a later `take` when it is in the size range. A full pool keeps the
+    /// larger buffers: a smaller kept one makes way, so that the small ring of an encoder's
+    /// short first write cannot hold a slot that the full-size rings need.
     pub fn give<T: 'static>(pool: &'static LocalKey<Pool<T>>, buffer: Box<[T]>, max_bytes: usize) {
         let bytes = buffer.len().saturating_mul(core::mem::size_of::<T>());
         if bytes < MIN_KEPT_BYTES || bytes > max_bytes {
@@ -215,9 +217,90 @@ mod recycle {
             if let Ok(mut kept) = kept.try_borrow_mut() {
                 if kept.len() < MAX_KEPT {
                     kept.push(buffer);
+                } else if let Some(at) = (0..kept.len()).min_by_key(|&at| kept[at].len()) {
+                    if kept[at].len() < buffer.len() {
+                        kept[at] = buffer;
+                    }
                 }
             }
         });
+    }
+
+    /// Drops every buffer kept on this thread.
+    pub fn clear() {
+        fn empty<T: 'static>(pool: &'static LocalKey<Pool<T>>) {
+            let _ = pool.try_with(|kept| {
+                if let Ok(mut kept) = kept.try_borrow_mut() {
+                    *kept = Vec::new();
+                }
+            });
+        }
+        empty(&TABLES);
+        empty(&COMMANDS);
+        empty(&RINGS);
+    }
+
+    /// The lengths of the buffers `pool` keeps on this thread.
+    #[cfg(test)]
+    pub fn kept_lens<T: 'static>(pool: &'static LocalKey<Pool<T>>) -> Vec<usize> {
+        pool.with(|kept| kept.borrow().iter().map(|b| b.len()).collect())
+    }
+}
+
+/// Gives back the encoder buffers that `StandardAlloc` keeps for reuse on this thread
+/// (at most two bucket tables, two command buffers and two ring buffers, up to about
+/// 8 MiB each). Call it when the thread goes idle: they are kept for the thread's life
+/// otherwise. The next encoder on the thread allocates them fresh again.
+#[cfg(feature = "std")]
+pub fn free_thread_buffers() {
+    recycle::clear();
+}
+
+#[cfg(all(test, feature = "std"))]
+mod recycle_test {
+    use super::recycle;
+    use std::io::Write;
+    use std::vec::Vec;
+
+    /// The rings an encoder leaves to the pool: a first write of `first` bytes (a ring of
+    /// that size when it is less than a block), then a block, so the ring grows to full size.
+    fn encode(first: usize) {
+        let input: Vec<u8> = (0..first + (1 << 16))
+            .map(|i| (i * 7 % 251) as u8)
+            .collect();
+        let mut writer = crate::CompressorWriter::new(Vec::new(), 4096, 5, 22);
+        writer.write_all(&input[..first]).unwrap();
+        writer.flush().unwrap();
+        writer.write_all(&input[first..]).unwrap();
+        drop(writer.into_inner());
+    }
+
+    #[test]
+    fn small_first_writes_leave_room_for_full_rings() {
+        recycle::clear();
+        encode(1 << 16);
+        let full = recycle::kept_lens(&recycle::RINGS);
+        assert_eq!(full.len(), 1);
+        let full = full[0];
+        recycle::clear();
+        // Small first writes of different lengths, each ring given back when the ring
+        // grows: they used to fill both slots, and every full ring after that was dropped.
+        for first in [20_000, 30_000, 40_000, 50_000] {
+            encode(first);
+        }
+        assert!(recycle::kept_lens(&recycle::RINGS).contains(&full));
+        recycle::clear();
+    }
+
+    #[test]
+    fn free_thread_buffers_empties_the_pools() {
+        encode(1 << 16);
+        assert!(!recycle::kept_lens(&recycle::RINGS).is_empty());
+        assert!(!recycle::kept_lens(&recycle::TABLES).is_empty());
+        super::free_thread_buffers();
+        assert!(recycle::kept_lens(&recycle::RINGS).is_empty());
+        assert!(recycle::kept_lens(&recycle::TABLES).is_empty());
+        assert!(recycle::kept_lens(&recycle::COMMANDS).is_empty());
     }
 }
 
