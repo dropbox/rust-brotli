@@ -459,8 +459,8 @@ impl<T: SliceWrapperMut<u32> + SliceWrapper<u32> + BasicHashComputer> BasicHashe
         if ix_end >= ix_start + lookahead * 2 {
             let chunk_count = (ix_end - ix_start) / 4;
             for chunk_id in 0..chunk_count {
-                let i = (ix_start + chunk_id * 4) & mask;
-                let word11 = data.split_at(i).1.split_at(11).0;
+                let i = ix_start + chunk_id * 4;
+                let word11 = data.split_at(i & mask).1.split_at(11).0;
                 let mixed0 = self.HashBytes(word11);
                 let mixed1 = self.HashBytes(word11.split_at(1).1);
                 let mixed2 = self.HashBytes(word11.split_at(2).1);
@@ -1402,7 +1402,8 @@ impl<
             let shift = self.specialization.hash_shift();
             let chunk_count = (ix_end - ix_start) / 4;
             for chunk_id in 0..chunk_count {
-                let i = (ix_start + chunk_id * 4) & mask;
+                let ix = ix_start + chunk_id * 4;
+                let i = ix & mask;
                 let ffffffff = 0xffff_ffff;
                 let word = u64::from(data[i])
                     | (u64::from(data[i + 1]) << 8)
@@ -1443,10 +1444,10 @@ impl<
                     (mixed2 << self.specialization.block_bits()) + num_ref2 as usize;
                 let offset3: usize =
                     (mixed3 << self.specialization.block_bits()) + num_ref3 as usize;
-                buckets[offset0] = (i) as u32;
-                buckets[offset1] = (i + 1) as u32;
-                buckets[offset2] = (i + 2) as u32;
-                buckets[offset3] = (i + 3) as u32;
+                buckets[offset0] = (ix) as u32;
+                buckets[offset1] = (ix + 1) as u32;
+                buckets[offset2] = (ix + 2) as u32;
+                buckets[offset3] = (ix + 3) as u32;
             }
             return ix_start + chunk_count * 4;
         }
