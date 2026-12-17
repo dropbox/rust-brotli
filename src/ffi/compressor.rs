@@ -8,15 +8,17 @@ use std::panic;
 #[cfg(all(feature = "std", not(feature = "pass-through-ffi-panics")))]
 use std::{io, thread};
 
+use brotli_decompressor::ffi::alloc_util;
 use brotli_decompressor::ffi::alloc_util::SubclassableAllocator;
 use brotli_decompressor::ffi::interface::{
     brotli_alloc_func, brotli_free_func, c_void, CAllocator,
 };
-use brotli_decompressor::ffi::{
-    alloc_util, slice_from_raw_parts_or_nil, slice_from_raw_parts_or_nil_mut,
-};
 
 use super::alloc_util::BrotliSubclassableAllocator;
+use super::raw_slice::{
+    advance_cursor, advance_cursor_mut, byte_ranges_overlap, checked_slice, checked_slice_mut,
+    stream_buffers,
+};
 use crate::enc::encode::BrotliEncoderDestroyInstance as InternalBrotliEncoderDestroyInstance;
 use crate::enc::encode::BrotliEncoderStateStruct;
 
@@ -103,8 +105,7 @@ pub unsafe extern "C" fn BrotliEncoderCreateInstance(
             if ptr.is_null() {
                 return core::ptr::null_mut();
             }
-            let brotli_decoder_state_ptr =
-                core::mem::transmute::<*mut c_void, *mut BrotliEncoderState>(ptr);
+            let brotli_decoder_state_ptr = ptr.cast::<BrotliEncoderState>();
             core::ptr::write(brotli_decoder_state_ptr, to_box);
             brotli_decoder_state_ptr
         } else {
@@ -152,7 +153,7 @@ pub unsafe extern "C" fn BrotliEncoderDestroyInstance(state_ptr: *mut BrotliEnco
     if (*state_ptr).custom_allocator.alloc_func.is_some() {
         if let Some(free_fn) = (*state_ptr).custom_allocator.free_func {
             let _to_free = core::ptr::read(state_ptr);
-            let ptr = core::mem::transmute::<*mut BrotliEncoderState, *mut c_void>(state_ptr);
+            let ptr = state_ptr.cast::<c_void>();
             free_fn((*state_ptr).custom_allocator.opaque, ptr);
         }
     } else {
@@ -184,7 +185,10 @@ pub unsafe extern "C" fn BrotliEncoderSetCustomDictionary(
     dict: *const u8,
 ) {
     if let Err(panic_err) = catch_panic(|| {
-        let dict_slice = slice_from_raw_parts_or_nil(dict, size);
+        let dict_slice = match checked_slice(dict, size) {
+            Some(dict_slice) => dict_slice,
+            None => return 0,
+        };
         (*state_ptr)
             .compressor
             .set_custom_dictionary(size, dict_slice);
@@ -239,9 +243,25 @@ unsafe extern "C" fn CBrotliEncoderCompress(
     encoded_size: *mut usize,
     encoded_buffer: *mut u8,
 ) -> i32 {
+    if encoded_size.is_null() {
+        return 0;
+    }
     catch_panic(|| {
-        let input_buf = slice_from_raw_parts_or_nil(input_buffer, input_size);
-        let encoded_buf = slice_from_raw_parts_or_nil_mut(encoded_buffer, *encoded_size);
+        // The input must not overlap the output: a shared slice may not alias a mutable one.
+        let buffers =
+            if byte_ranges_overlap(input_buffer, input_size, encoded_buffer, *encoded_size) {
+                None
+            } else {
+                checked_slice(input_buffer, input_size)
+                    .zip(checked_slice_mut(encoded_buffer, *encoded_size))
+            };
+        let (input_buf, encoded_buf) = match buffers {
+            Some(buffers) => buffers,
+            None => {
+                *encoded_size = 0;
+                return 0;
+            }
+        };
         let allocators = CAllocator {
             alloc_func: None,
             free_func: None,
@@ -359,6 +379,9 @@ unsafe extern "C" fn CBrotliEncoderCompressStream(
     output_buf_ptr: *mut *mut u8,
     total_out: *mut usize,
 ) -> i32 {
+    if state_ptr.is_null() {
+        return 0;
+    }
     catch_panic(|| {
         let mut input_offset = 0usize;
         let mut output_offset = 0usize;
@@ -375,43 +398,38 @@ unsafe extern "C" fn CBrotliEncoderCompressStream(
             _ => return 0,
         };
         {
-            let (input_buf, input_any): (&[u8], bool) = if *available_in != 0 {
-                (
-                    slice_from_raw_parts_or_nil(*input_buf_ptr, *available_in),
-                    true,
-                )
-            } else {
-                (&[], false)
-            };
-            let (output_buf, output_any): (&mut [u8], bool) = if *available_out != 0 {
-                (
-                    slice_from_raw_parts_or_nil_mut(*output_buf_ptr, *available_out),
-                    true,
-                )
-            } else {
-                (&mut [], false)
-            };
+            let (input_buf, output_buf) =
+                match stream_buffers(input_buf_ptr, available_in, output_buf_ptr, available_out) {
+                    Some(buffers) => buffers,
+                    None => return 0,
+                };
+            // The encoder keeps its own count of what is left; the caller's cursors are derived
+            // below from the offsets instead, which slicing has bounds-checked.
+            let mut encoder_available_in = input_buf.len();
+            let mut encoder_available_out = output_buf.len();
             let total_out_before = (*state_ptr).compressor.total_out_;
             let mut to = Some(0);
             result = (*state_ptr).compressor.compress_stream(
                 translated_op,
-                &mut *available_in,
+                &mut encoder_available_in,
                 input_buf,
                 &mut input_offset,
-                &mut *available_out,
+                &mut encoder_available_out,
                 output_buf,
                 &mut output_offset,
                 &mut to,
                 &mut |_a, _b, _c, _d| (),
             );
+            debug_assert_eq!(encoder_available_in + input_offset, input_buf.len());
+            debug_assert_eq!(encoder_available_out + output_offset, output_buf.len());
             if !total_out.is_null() && (*state_ptr).compressor.total_out_ != total_out_before {
                 *total_out = to.unwrap_or(0);
             }
-            if input_any {
-                *input_buf_ptr = (*input_buf_ptr).add(input_offset);
-            }
-            if output_any {
-                *output_buf_ptr = (*output_buf_ptr).add(output_offset);
+            if input_offset > input_buf.len()
+                || !advance_cursor_mut(output_buf_ptr, available_out, output_buf, output_offset)
+                || !advance_cursor(input_buf_ptr, available_in, input_buf, input_offset)
+            {
+                return 0;
             }
         }
         if result {
@@ -432,10 +450,7 @@ pub unsafe extern "C" fn BrotliEncoderMallocU8(
     size: usize,
 ) -> *mut u8 {
     if let Some(alloc_fn) = (*state_ptr).custom_allocator.alloc_func {
-        core::mem::transmute::<*mut c_void, *mut u8>(alloc_fn(
-            (*state_ptr).custom_allocator.opaque,
-            size,
-        ))
+        alloc_fn((*state_ptr).custom_allocator.opaque, size).cast::<u8>()
     } else {
         alloc_util::alloc_stdlib(size)
     }
@@ -448,10 +463,7 @@ pub unsafe extern "C" fn BrotliEncoderFreeU8(
     size: usize,
 ) {
     if let Some(free_fn) = (*state_ptr).custom_allocator.free_func {
-        free_fn(
-            (*state_ptr).custom_allocator.opaque,
-            core::mem::transmute::<*mut u8, *mut c_void>(data),
-        );
+        free_fn((*state_ptr).custom_allocator.opaque, data.cast::<c_void>());
     } else {
         alloc_util::free_stdlib(data, size);
     }
@@ -467,10 +479,7 @@ pub unsafe extern "C" fn BrotliEncoderMallocUsize(
             Some(alloc_size) => alloc_size,
             None => return core::ptr::null_mut(),
         };
-        core::mem::transmute::<*mut c_void, *mut usize>(alloc_fn(
-            (*state_ptr).custom_allocator.opaque,
-            alloc_size,
-        ))
+        alloc_fn((*state_ptr).custom_allocator.opaque, alloc_size).cast::<usize>()
     } else {
         alloc_util::alloc_stdlib(size)
     }
@@ -482,10 +491,7 @@ pub unsafe extern "C" fn BrotliEncoderFreeUsize(
     size: usize,
 ) {
     if let Some(free_fn) = (*state_ptr).custom_allocator.free_func {
-        free_fn(
-            (*state_ptr).custom_allocator.opaque,
-            core::mem::transmute::<*mut usize, *mut c_void>(data),
-        );
+        free_fn((*state_ptr).custom_allocator.opaque, data.cast::<c_void>());
     } else {
         alloc_util::free_stdlib(data, size);
     }
@@ -703,6 +709,110 @@ mod test {
             );
             assert_eq!(total_out, written);
             BrotliEncoderDestroyInstance(state);
+        }
+    }
+
+    // A null buffer with a nonzero length used to reach slice::from_raw_parts, which is undefined
+    // behavior and aborts debug builds before catch_unwind can run. It is now rejected, as the
+    // decoder FFI does, as is an input that overlaps the output.
+    #[cfg(feature = "std")]
+    #[test]
+    fn test_compress_rejects_invalid_buffers() {
+        let mut buf = [b'a'; 128];
+        unsafe {
+            let mut encoded_size = 64;
+            let ret = CBrotliEncoderCompress(
+                5,
+                22,
+                0,
+                64,
+                core::ptr::null(),
+                &mut encoded_size,
+                buf.as_mut_ptr(),
+            );
+            assert_eq!((ret, encoded_size), (0, 0));
+            encoded_size = 64;
+            let ret = CBrotliEncoderCompress(
+                5,
+                22,
+                0,
+                64,
+                buf.as_ptr(),
+                &mut encoded_size,
+                buf.as_mut_ptr().add(32),
+            );
+            assert_eq!((ret, encoded_size), (0, 0));
+
+            let state = BrotliEncoderCreateInstance(None, None, core::ptr::null_mut());
+            let mut input_ptr: *const u8 = core::ptr::null();
+            let mut output_ptr = buf.as_mut_ptr().add(64);
+            let (mut available_in, mut available_out) = (64usize, 64usize);
+            for overlap in [false, true] {
+                if overlap {
+                    input_ptr = buf.as_ptr().add(32);
+                }
+                let ret = BrotliEncoderCompressStream(
+                    state,
+                    BrotliEncoderOperation::BROTLI_OPERATION_PROCESS,
+                    &mut available_in,
+                    &mut input_ptr,
+                    &mut available_out,
+                    &mut output_ptr,
+                    core::ptr::null_mut(),
+                );
+                assert_eq!((ret, available_in, available_out), (0, 64, 64));
+                assert_eq!(output_ptr, buf.as_mut_ptr().add(64));
+            }
+            BrotliEncoderDestroyInstance(state);
+        }
+    }
+
+    // Each streaming call must move the caller's cursors by exactly what it consumed.
+    #[cfg(feature = "std")]
+    #[test]
+    fn test_compress_stream_cursors_track_offsets() {
+        let input: std::vec::Vec<u8> = (0..20000u32).map(|i| (i * 7 % 251) as u8).collect();
+        for quality in [0u32, 1, 5, 11] {
+            let mut compressed = std::vec::Vec::new();
+            let mut consumed = 0;
+            unsafe {
+                let state = BrotliEncoderCreateInstance(None, None, core::ptr::null_mut());
+                assert_eq!(CBrotliEncoderSetParameter(state, 1, quality), 1);
+                while BrotliEncoderIsFinished(state) == 0 {
+                    let chunk = &input[consumed..core::cmp::min(input.len(), consumed + 333)];
+                    let op = if consumed + chunk.len() == input.len() {
+                        2
+                    } else {
+                        0
+                    };
+                    let mut output = [0u8; 97];
+                    let (mut available_in, mut next_in) = (chunk.len(), chunk.as_ptr());
+                    let (mut available_out, mut next_out) = (output.len(), output.as_mut_ptr());
+                    let ret = CBrotliEncoderCompressStream(
+                        state,
+                        op,
+                        &mut available_in,
+                        &mut next_in,
+                        &mut available_out,
+                        &mut next_out,
+                        core::ptr::null_mut(),
+                    );
+                    assert_eq!(ret, 1);
+                    let (used_in, used_out) = (chunk.len() - available_in, 97 - available_out);
+                    if used_in != 0 {
+                        assert_eq!(next_in, chunk.as_ptr().add(used_in));
+                    }
+                    if used_out != 0 {
+                        assert_eq!(next_out, output.as_mut_ptr().add(used_out));
+                    }
+                    consumed += used_in;
+                    compressed.extend_from_slice(&output[..used_out]);
+                }
+                BrotliEncoderDestroyInstance(state);
+            }
+            let mut decoded = std::vec::Vec::new();
+            ::BrotliDecompress(&mut &compressed[..], &mut decoded).unwrap();
+            assert_eq!(decoded, input);
         }
     }
 }

@@ -4,8 +4,8 @@ use std::io::Write;
 #[cfg(all(feature = "std", not(feature = "pass-through-ffi-panics")))]
 use std::{io, panic, thread};
 
+use super::raw_slice::{advance_cursor, advance_cursor_mut, stream_buffers};
 pub use brotli_decompressor::ffi::interface::c_void;
-use brotli_decompressor::ffi::{slice_from_raw_parts_or_nil, slice_from_raw_parts_or_nil_mut};
 
 use crate::concat::BroCatli;
 pub use crate::concat::BroCatliResult;
@@ -87,16 +87,21 @@ pub unsafe extern "C" fn BroccoliConcatStream(
     output_buf_ptr: *mut *mut u8,
 ) -> BroccoliResult {
     catch_panic(|| {
-        let input_buf = slice_from_raw_parts_or_nil(*input_buf_ptr, *available_in);
-        let output_buf = slice_from_raw_parts_or_nil_mut(*output_buf_ptr, *available_out);
+        let (input_buf, output_buf) =
+            match stream_buffers(input_buf_ptr, available_in, output_buf_ptr, available_out) {
+                Some(buffers) if !state.is_null() => buffers,
+                _ => return BroCatliResult::BrotliFileNotCraftedForConcatenation,
+            };
         let mut input_offset = 0usize;
         let mut output_offset = 0usize;
         let mut bro_catli: BroCatli = (*state).into();
         let ret = bro_catli.stream(input_buf, &mut input_offset, output_buf, &mut output_offset);
-        *input_buf_ptr = (*input_buf_ptr).add(input_offset);
-        *output_buf_ptr = (*output_buf_ptr).add(output_offset);
-        *available_in -= input_offset;
-        *available_out -= output_offset;
+        if input_offset > input_buf.len()
+            || !advance_cursor_mut(output_buf_ptr, available_out, output_buf, output_offset)
+            || !advance_cursor(input_buf_ptr, available_in, input_buf, input_offset)
+        {
+            return BroCatliResult::BrotliFileNotCraftedForConcatenation;
+        }
         *state = BroccoliState::from(bro_catli);
         ret
     })
@@ -136,12 +141,18 @@ pub unsafe extern "C" fn BroccoliConcatFinish(
     output_buf_ptr: *mut *mut u8,
 ) -> BroCatliResult {
     catch_panic(|| {
-        let output_buf = slice_from_raw_parts_or_nil_mut(*output_buf_ptr, *available_out);
+        let no_input = 0usize;
+        let (_, output_buf) =
+            match stream_buffers(core::ptr::null(), &no_input, output_buf_ptr, available_out) {
+                Some(buffers) if !state.is_null() => buffers,
+                _ => return BroCatliResult::BrotliFileNotCraftedForConcatenation,
+            };
         let mut output_offset = 0usize;
         let mut bro_catli: BroCatli = (*state).into();
         let ret = bro_catli.finish(output_buf, &mut output_offset);
-        *output_buf_ptr = (*output_buf_ptr).add(output_offset);
-        *available_out -= output_offset;
+        if !advance_cursor_mut(output_buf_ptr, available_out, output_buf, output_offset) {
+            return BroCatliResult::BrotliFileNotCraftedForConcatenation;
+        }
         *state = BroccoliState::from(bro_catli);
         ret
     })
@@ -228,6 +239,44 @@ mod test {
                 &mut output_buf,
             )
         };
+        assert_eq!(
+            result,
+            super::BroccoliResult::BrotliFileNotCraftedForConcatenation
+        );
+    }
+
+    // A null buffer with a nonzero length used to reach slice::from_raw_parts. It is now rejected,
+    // leaving the caller's cursors as they were, as is an input that overlaps the output.
+    #[test]
+    fn test_concat_rejects_invalid_buffers() {
+        let mut state: super::BroccoliState = super::BroccoliCreateInstanceWithWindowSize(22);
+        let mut output = [0u8; 32];
+        let mut input_buf: *const u8 = core::ptr::null();
+        let mut output_buf = output.as_mut_ptr();
+        let (mut available_in, mut available_out) = (4usize, output.len());
+        for overlap in [false, true] {
+            if overlap {
+                input_buf = output.as_ptr();
+            }
+            let result = unsafe {
+                super::BroccoliConcatStream(
+                    &mut state,
+                    &mut available_in,
+                    &mut input_buf,
+                    &mut available_out,
+                    &mut output_buf,
+                )
+            };
+            assert_eq!(
+                result,
+                super::BroccoliResult::BrotliFileNotCraftedForConcatenation
+            );
+            assert_eq!((available_in, available_out), (4, output.len()));
+            assert_eq!(output_buf, output.as_mut_ptr());
+        }
+        output_buf = core::ptr::null_mut();
+        let result =
+            unsafe { super::BroccoliConcatFinish(&mut state, &mut available_out, &mut output_buf) };
         assert_eq!(
             result,
             super::BroccoliResult::BrotliFileNotCraftedForConcatenation

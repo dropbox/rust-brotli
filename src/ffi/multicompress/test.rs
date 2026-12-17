@@ -586,3 +586,39 @@ fn test_compress_work_pool_zeroes_encoded_size_on_failure() {
     assert_eq!(ret, 0);
     assert_eq!(encoded_size, 0);
 }
+
+// A null buffer with a nonzero length used to reach slice::from_raw_parts. It is now rejected, as
+// is an input that overlaps the output, with *encoded_size left at 0.
+#[test]
+fn test_compress_multi_rejects_invalid_buffers() {
+    let params = [BrotliEncoderParameter::BROTLI_PARAM_QUALITY];
+    let values = [3u32];
+    let mut buf = [b'a'; 256];
+    let output = unsafe { buf.as_mut_ptr().add(128) };
+    let cases: [(*const BrotliEncoderParameter, *const u8); 3] = [
+        (params.as_ptr(), core::ptr::null()),
+        (core::ptr::null(), buf.as_ptr()),
+        (params.as_ptr(), buf.as_ptr().wrapping_add(64)), // overlaps the output
+    ];
+    for num_threads in [1usize, 4] {
+        for (keys, input) in cases {
+            let mut encoded_size = 128;
+            let ret = unsafe {
+                BrotliEncoderCompressMulti(
+                    1,
+                    keys,
+                    values.as_ptr(),
+                    128,
+                    input,
+                    &mut encoded_size,
+                    output,
+                    num_threads,
+                    None,
+                    None,
+                    core::ptr::null_mut(),
+                )
+            };
+            assert_eq!((ret, encoded_size), (0, 0));
+        }
+    }
+}

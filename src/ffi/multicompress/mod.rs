@@ -14,11 +14,11 @@ use brotli_decompressor::ffi::alloc_util::SubclassableAllocator;
 use brotli_decompressor::ffi::interface::{
     brotli_alloc_func, brotli_free_func, c_void, CAllocator,
 };
-use brotli_decompressor::ffi::{slice_from_raw_parts_or_nil, slice_from_raw_parts_or_nil_mut};
 use {core, enc};
 
 use super::alloc_util::BrotliSubclassableAllocator;
 use super::compressor;
+use super::raw_slice::{byte_ranges_overlap, checked_slice, checked_slice_mut, is_valid_slice_ptr};
 use crate::enc::backward_references::{BrotliEncoderParams, UnionHasher};
 use crate::enc::encode::{
     encoder_parameter_from_u32, set_parameter, BrotliEncoderDestroyInstance,
@@ -68,6 +68,35 @@ unsafe fn param_key(param_keys: *const BrotliEncoderParameter, i: usize) -> u32 
         2 => core::ptr::read(entry as *const u16) as u32,
         _ => core::ptr::read(entry as *const u32),
     }
+}
+
+/// Checks and borrows the caller's parameter values, input and output buffer, or returns `None`
+/// if any pointer and length pair cannot form a slice or the input overlaps the output. The keys
+/// are only checked here: `param_key` reads them one at a time so that an undeclared value from C
+/// never forms a `BrotliEncoderParameter`.
+///
+/// # Safety
+///
+/// The pointers must be valid for the given lengths, as the C API requires.
+unsafe fn checked_buffers<'a>(
+    num_params: usize,
+    param_keys: *const BrotliEncoderParameter,
+    param_values: *const u32,
+    input_size: usize,
+    input: *const u8,
+    output_capacity: usize,
+    encoded: *mut u8,
+) -> Option<(&'a [u32], &'a [u8], &'a mut [u8])> {
+    if !is_valid_slice_ptr(param_keys, num_params)
+        || byte_ranges_overlap(input, input_size, encoded, output_capacity)
+    {
+        return None;
+    }
+    Some((
+        checked_slice(param_values, num_params)?,
+        checked_slice(input, input_size)?,
+        checked_slice_mut(encoded, output_capacity)?,
+    ))
 }
 
 unsafe fn help_brotli_encoder_compress_single(
@@ -134,9 +163,18 @@ pub unsafe extern "C" fn BrotliEncoderCompressMulti(
     let output_capacity = *encoded_size;
     *encoded_size = 0;
     compressor::catch_panic(|| {
-        let param_values_slice = slice_from_raw_parts_or_nil(param_values, num_params);
-        let input_slice = slice_from_raw_parts_or_nil(input, input_size);
-        let output_slice = slice_from_raw_parts_or_nil_mut(encoded, output_capacity);
+        let (param_values_slice, input_slice, output_slice) = match checked_buffers(
+            num_params,
+            param_keys,
+            param_values,
+            input_size,
+            input,
+            output_capacity,
+            encoded,
+        ) {
+            Some(buffers) => buffers,
+            None => return 0,
+        };
         if num_threads == 1 {
             let allocators = CAllocator {
                 alloc_func,
@@ -163,7 +201,10 @@ pub unsafe extern "C" fn BrotliEncoderCompressMulti(
         let alloc_opaque = if alloc_opaque_per_thread.is_null() {
             &null_opaques[..]
         } else {
-            slice_from_raw_parts_or_nil(alloc_opaque_per_thread, desired_num_threads)
+            match checked_slice(alloc_opaque_per_thread, desired_num_threads) {
+                Some(alloc_opaque) => alloc_opaque,
+                None => return 0,
+            }
         };
         let mut params = BrotliEncoderParams::default();
         for (i, v) in param_values_slice.iter().enumerate() {
@@ -294,8 +335,7 @@ pub unsafe extern "C" fn BrotliEncoderCreateWorkPool(
             if ptr.is_null() {
                 return core::ptr::null_mut();
             }
-            let brotli_work_pool_ptr =
-                core::mem::transmute::<*mut c_void, *mut BrotliEncoderWorkPool>(ptr);
+            let brotli_work_pool_ptr = ptr.cast::<BrotliEncoderWorkPool>();
             core::ptr::write(brotli_work_pool_ptr, to_box);
             brotli_work_pool_ptr
         } else {
@@ -327,7 +367,7 @@ pub unsafe extern "C" fn BrotliEncoderDestroyWorkPool(work_pool_ptr: *mut Brotli
         if (*wpp.0).custom_allocator.alloc_func.is_some() {
             if let Some(free_fn) = (*wpp.0).custom_allocator.free_func {
                 let _to_free = core::ptr::read(wpp.0);
-                let ptr = core::mem::transmute::<*mut BrotliEncoderWorkPool, *mut c_void>(wpp.0);
+                let ptr = wpp.0.cast::<c_void>();
                 free_fn((*wpp.0).custom_allocator.opaque, ptr);
             }
         } else {
@@ -386,9 +426,23 @@ pub unsafe extern "C" fn BrotliEncoderCompressWorkPool(
         let alloc_opaque = if alloc_opaque_per_thread.is_null() {
             &null_opaques[..]
         } else {
-            slice_from_raw_parts_or_nil(alloc_opaque_per_thread, desired_num_threads)
+            match checked_slice(alloc_opaque_per_thread, desired_num_threads) {
+                Some(alloc_opaque) => alloc_opaque,
+                None => return 0,
+            }
         };
-        let param_values_slice = slice_from_raw_parts_or_nil(param_values, num_params);
+        let (param_values_slice, input_slice, output_slice) = match checked_buffers(
+            num_params,
+            param_keys,
+            param_values,
+            input_size,
+            input,
+            output_capacity,
+            encoded,
+        ) {
+            Some(buffers) => buffers,
+            None => return 0,
+        };
         let mut params = BrotliEncoderParams::default();
         for (i, v) in param_values_slice.iter().enumerate() {
             match encoder_parameter_from_u32(param_key(param_keys, i)) {
@@ -445,8 +499,8 @@ pub unsafe extern "C" fn BrotliEncoderCompressWorkPool(
         ];
         let res = enc::compress_worker_pool(
             &params,
-            &mut Owned::new(SliceRef(slice_from_raw_parts_or_nil(input, input_size))),
-            slice_from_raw_parts_or_nil_mut(encoded, output_capacity),
+            &mut Owned::new(SliceRef(input_slice)),
+            output_slice,
             &mut alloc_array[..num_threads],
             &mut (*work_pool_wrapper.0).work_pool,
         );
