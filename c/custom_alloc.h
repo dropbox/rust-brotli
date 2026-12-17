@@ -8,7 +8,7 @@ const uint32_t science = 0x5C1E11CE;
 void * custom_malloc_f(void* opaque, size_t user_size) {
     unsigned char * retval;
     size_t amt = user_size + 2*sizeof(opaque) + 4 + 32;
-    if (opaque == &use_fake_malloc) {
+    if (opaque == &use_fake_malloc && amt <= sizeof(huge_buffer) - huge_buffer_offset) {
         retval = &huge_buffer[huge_buffer_offset];
         huge_buffer_offset += amt;
     } else {

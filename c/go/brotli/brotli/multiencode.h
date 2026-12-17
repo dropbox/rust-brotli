@@ -72,7 +72,7 @@ BROTLI_ENC_API BrotliEncoderWorkPool* BrotliEncoderCreateWorkPool(
     size_t num_threads,
     brotli_alloc_func alloc_func,
     brotli_free_func free_func,
-    void** alloc_opaque_per_thread);
+    void* opaque);
 
 
 
