@@ -4,7 +4,8 @@
 use alloc_stdlib::StandardAlloc;
 
 use super::{
-    AdvHasher, AnyHasher, BrotliHasherParams, CloneWithAlloc, H5Sub, H9Opts, HQ7Sub, Struct1,
+    AdvHasher, AnyHasher, BasicHasher, BrotliHasherParams, CloneWithAlloc, H3Sub, H5Sub, H9Opts,
+    HQ7Sub, Struct1,
 };
 use crate::enc::SliceWrapper;
 use crate::memory::try_alloc_cell;
@@ -309,4 +310,59 @@ fn test_quality_11_large_window_font_mode_roundtrip() {
     let mut output = std::vec::Vec::<u8>::new();
     brotli_decompressor::BrotliDecompress(&mut &compressed[..], &mut output).unwrap();
     assert_eq!(&output[..], &input[..]);
+}
+
+#[test]
+fn test_store_range_after_ring_buffer_wraps() {
+    let mask = 0xffff;
+    let start = 3 * (mask + 1) + 16;
+    let end = start + 4096;
+    let params_hasher = BrotliHasherParams {
+        type_: 5,
+        block_bits: 4,
+        bucket_bits: 14,
+        num_last_distances_to_check: 4,
+        hash_len: 4,
+        literal_byte_score: 540,
+    };
+    let common = || Struct1 {
+        params: params_hasher,
+        is_prepared_: 1,
+        dict_num_lookups: 0,
+        dict_num_matches: 0,
+    };
+    let mut alloc = StandardAlloc::default();
+
+    let mut h3 = || BasicHasher {
+        GetHasherCommon: common(),
+        buckets_: H3Sub::<StandardAlloc> {
+            buckets_: try_alloc_cell(&mut alloc, 65538 + 8).unwrap(),
+        },
+        h9_opts: H9Opts::new(&params_hasher),
+    };
+    let (mut range, mut single) = (h3(), h3());
+    range.StoreRange(RANDOM_THEN_UNICODE, mask, start, end);
+    for ix in start..end {
+        single.Store(RANDOM_THEN_UNICODE, mask, ix);
+    }
+    assert!(range == single);
+
+    let mut h5 = || AdvHasher::<H5Sub, StandardAlloc> {
+        buckets: try_alloc_cell(&mut alloc, 1 << 18).unwrap(),
+        h9_opts: H9Opts::new(&params_hasher),
+        num: try_alloc_cell(&mut alloc, 1 << 14).unwrap(),
+        GetHasherCommon: common(),
+        specialization: H5Sub {
+            hash_shift_: 32 - 14,
+            bucket_size_: 1 << 14,
+            block_bits_: 4,
+            block_mask_: 15,
+        },
+    };
+    let (mut range, mut single) = (h5(), h5());
+    range.StoreRange(RANDOM_THEN_UNICODE, mask, start, end);
+    for ix in start..end {
+        single.Store(RANDOM_THEN_UNICODE, mask, ix);
+    }
+    assert!(range == single);
 }
