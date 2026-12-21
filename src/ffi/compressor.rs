@@ -199,7 +199,15 @@ pub unsafe extern "C" fn BrotliEncoderTakeOutput(
     state_ptr: *mut BrotliEncoderState,
     size: *mut usize,
 ) -> *const u8 {
-    (*state_ptr).compressor.take_output(&mut *size).as_ptr()
+    // With nothing to take, take_output yields an empty slice, whose as_ptr is a
+    // dangling non-null address. Return NULL instead, as BrotliDecoderTakeOutput
+    // does, so the caller can tell "no output" from a buffer it may read.
+    let output = (*state_ptr).compressor.take_output(&mut *size);
+    if output.is_empty() {
+        core::ptr::null()
+    } else {
+        output.as_ptr()
+    }
 }
 #[no_mangle]
 pub extern "C" fn BrotliEncoderVersion() -> u32 {
@@ -662,6 +670,42 @@ mod test {
             ALLOC_CALLS.load(core::sync::atomic::Ordering::SeqCst),
             calls_before
         );
+    }
+
+    // The take loop the header documents ends when TakeOutput returns NULL,
+    // the way BrotliDecoderTakeOutput and the reference encoder end it.
+    #[cfg(feature = "std")]
+    #[test]
+    fn test_take_output_returns_null_when_there_is_nothing_to_take() {
+        unsafe {
+            let state = BrotliEncoderCreateInstance(None, None, core::ptr::null_mut());
+            assert!(!state.is_null());
+            let input = b"hello hello hello";
+            let (mut available_in, mut next_in) = (input.len(), input.as_ptr());
+            // No output space, so everything the encoder writes stays internal.
+            let (mut available_out, mut next_out) = (0usize, core::ptr::null_mut::<u8>());
+            assert_eq!(
+                BrotliEncoderCompressStream(
+                    state,
+                    BrotliEncoderOperation::BROTLI_OPERATION_FINISH,
+                    &mut available_in,
+                    &mut next_in,
+                    &mut available_out,
+                    &mut next_out,
+                    core::ptr::null_mut(),
+                ),
+                1
+            );
+            assert_eq!(BrotliEncoderHasMoreOutput(state), 1);
+            let mut size = 0usize;
+            assert!(!BrotliEncoderTakeOutput(state, &mut size).is_null());
+            assert_ne!(size, 0);
+            assert_eq!(BrotliEncoderHasMoreOutput(state), 0);
+            size = 0;
+            assert!(BrotliEncoderTakeOutput(state, &mut size).is_null());
+            assert_eq!(size, 0);
+            BrotliEncoderDestroyInstance(state);
+        }
     }
 
     // A FINISH call after the stream is finished writes no output, and C
