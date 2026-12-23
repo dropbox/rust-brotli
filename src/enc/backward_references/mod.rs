@@ -86,7 +86,12 @@ impl<'a> FastWindow<'a> {
         // In bounds: `limit != 0` means `cur < limit`, so `cur + need < data.len()`, and
         // `best_len <= need`.
         let cur_byte = self.byte(self.cur + best_len);
-        (min(self.limit, mask - best_len + 1), cur_byte)
+        // `best_len <= mask`, so the subtraction holds; the `+ 1` saturates for a mask of
+        // `usize::MAX` (the encoder never passes one here, but `FindLongestMatch` is public).
+        (
+            min(self.limit, (mask - best_len).saturating_add(1)),
+            cur_byte,
+        )
     }
     /// The byte at `ix`.
     #[inline(always)]
@@ -1937,14 +1942,18 @@ impl<
         let data = search.data;
         let ring_buffer_mask = search.ring_buffer_mask;
         // The straight window: the position being matched and the `max_length` bytes after
-        // it lie before the end of the ring and of the slice, nothing has wrapped yet
-        // (`cur_ix` is its own masked value), and every candidate a search accepts is
-        // `backward <= max_backward <= cur_ix` bytes behind, so at `cur_ix - backward` in
-        // `0..=cur_ix`, unmasked. The ring-end tests (`cur_ix_masked + best_len`
-        // and `prev_ix + best_len` at most `mask`) hold for every such candidate, since
+        // it lie before the end of the ring and of the slice, so `cur_ix <= mask` and
+        // masking it changes nothing. Every candidate a search accepts is
+        // `backward <= max_backward <= cur_ix` bytes behind, at
+        // `prev_ix = cur_ix - backward <= cur_ix <= mask`, so masking it changes nothing
+        // either and it is read unmasked. This is arithmetic, not history: with a large
+        // window the ring may already have wrapped (`WrapPosition` keeps positions in
+        // `[2^30, 2^31)` past 3 GiB) and a search still passes the test. The ring-end tests
+        // (`cur_ix_masked + best_len` and `prev_ix + best_len` at most `mask`) hold for
+        // every such candidate, since `prev_ix <= cur_ix` and
+        // `cur_ix + best_len <= cur_ix + max_length < straight_end <= mask + 1`, with
         // `best_len <= max_length` throughout: it starts so and only becomes a match
-        // length, which `max_length` bounds. Any search of an input no longer than the
-        // ring is of this kind; the others take `find_longest_match_wrapped`.
+        // length, which `max_length` bounds. The others take `find_longest_match_wrapped`.
         let straight_end = min(data.len(), ring_buffer_mask.wrapping_add(1));
         if !(cur_ix < straight_end
             && max_length < straight_end - cur_ix
@@ -3333,4 +3342,20 @@ pub(crate) fn try_create_backward_references<
         ),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod fast_window_test {
+    use super::FastWindow;
+
+    #[test]
+    fn reach_takes_the_largest_mask_with_no_best_length() {
+        // A mask of `usize::MAX` with `best_len == 0` overflowed in `reach` (a panic in
+        // debug builds); `AnyHasher::FindLongestMatch` is public and takes any mask.
+        let data = [7u8; 64];
+        let window = FastWindow::new(&data, 0, 4);
+        let (reach, cur_byte) = window.reach(0, usize::MAX);
+        assert_eq!(reach, data.len() - 4);
+        assert_eq!(cur_byte, 7);
+    }
 }

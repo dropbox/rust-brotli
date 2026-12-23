@@ -61,6 +61,8 @@ pub use interface::{InputPair, InputReference, InputReferenceMut};
 pub use self::backward_references::{
     hash_to_binary_tree, hq as backward_references_hq, BrotliEncoderParams, UnionHasher,
 };
+#[cfg(feature = "std")]
+pub use self::combined_alloc::free_thread_buffers;
 pub use self::combined_alloc::{BrotliAlloc, CombiningAllocator};
 use self::encode::{BrotliEncoderDestroyInstance, BrotliEncoderOperation};
 pub use self::encode::{
