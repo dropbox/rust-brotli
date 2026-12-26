@@ -193,6 +193,10 @@ impl<ErrType, R: CustomRead<ErrType>, BufferType: SliceWrapperMut<u8>, Alloc: Br
                 return Err(error());
             }
         }
+        // The loop below only ends once it has written something.
+        if buf.is_empty() {
+            return Ok(0);
+        }
         let mut nop_callback =
             |_data: &mut interface::PredictionModeContextMap<interface::InputReferenceMut>,
              _cmds: &mut [interface::StaticCommand],
