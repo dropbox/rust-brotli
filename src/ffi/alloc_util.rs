@@ -48,7 +48,7 @@ unsafe impl<T: Clone + Default + Send> Send for SendableMemoryBlock<T> {}
 #[cfg(not(feature = "std"))]
 #[cfg(feature = "no-stdlib-ffi-binding")]
 #[panic_handler]
-extern "C" fn panic_impl(_: &::core::panic::PanicInfo) -> ! {
+fn panic_impl(_: &::core::panic::PanicInfo) -> ! {
     loop {}
 }
 
