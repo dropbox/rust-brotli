@@ -125,7 +125,7 @@ pub unsafe extern "C" fn instantiate_functions(must_be_null: *const u8) {
 
 #[cfg(not(feature = "std"))]
 #[panic_handler]
-extern "C" fn panic_impl(_: &::core::panic::PanicInfo) -> ! {
+fn panic_impl(_: &::core::panic::PanicInfo) -> ! {
     loop {}
 }
 
