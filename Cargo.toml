@@ -21,6 +21,7 @@ include = [
   "/tests/**/*.rs",
   "/Cargo.toml",
   "/README.md",
+  "/CHANGES.md",
   "/LICENSE.BSD-3-Clause",
   "/LICENSE.MIT",
 ]
