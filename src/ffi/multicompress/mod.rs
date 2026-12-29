@@ -294,8 +294,7 @@ pub unsafe extern "C" fn BrotliEncoderCreateWorkPool(
             if ptr.is_null() {
                 return core::ptr::null_mut();
             }
-            let brotli_work_pool_ptr =
-                core::mem::transmute::<*mut c_void, *mut BrotliEncoderWorkPool>(ptr);
+            let brotli_work_pool_ptr = ptr.cast::<BrotliEncoderWorkPool>();
             core::ptr::write(brotli_work_pool_ptr, to_box);
             brotli_work_pool_ptr
         } else {
@@ -327,7 +326,7 @@ pub unsafe extern "C" fn BrotliEncoderDestroyWorkPool(work_pool_ptr: *mut Brotli
         if (*wpp.0).custom_allocator.alloc_func.is_some() {
             if let Some(free_fn) = (*wpp.0).custom_allocator.free_func {
                 let _to_free = core::ptr::read(wpp.0);
-                let ptr = core::mem::transmute::<*mut BrotliEncoderWorkPool, *mut c_void>(wpp.0);
+                let ptr = wpp.0.cast::<c_void>();
                 free_fn((*wpp.0).custom_allocator.opaque, ptr);
             }
         } else {

@@ -1,3 +1,4 @@
 disallowed-methods = [
     { path = "alloc_no_stdlib::Allocator::alloc_cell", reason = "Use try_alloc_cell to handle allocation failure" },
+    { path = "core::mem::transmute", reason = "Cast raw pointers with .cast() so the compiler checks the conversion" },
 ]
