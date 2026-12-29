@@ -744,7 +744,7 @@ pub fn speed_to_u8(data: u16) -> u8 {
     let length = 16 - data.leading_zeros() as u8;
     let mantissa = if data != 0 {
         let rem = data - (1 << (length - 1));
-        (rem << 3) >> (length - 1)
+        (u32::from(rem) << 3) >> (length - 1)
     } else {
         0
     };
@@ -757,8 +757,8 @@ pub fn u8_to_speed(data: u8) -> u16 {
         0
     } else {
         let log_val = (data >> 3) - 1;
-        let rem = (u16::from(data) & 0x07) << log_val;
-        (1u16 << log_val) | (rem >> 3)
+        let rem = (u32::from(data) & 0x07) << log_val;
+        (1u16 << log_val) | ((rem >> 3) as u16)
     }
 }
 
@@ -768,6 +768,26 @@ mod test {
     fn tst_u8_to_speed(data: u16) {
         assert_eq!(u8_to_speed(speed_to_u8(data)), data);
     }
+    #[test]
+    fn test_large_speed_encoding() {
+        assert_eq!(speed_to_u8(24576), 124);
+        assert_eq!(u8_to_speed(124), 24576);
+        assert_eq!(speed_to_u8(49152), 132);
+        assert_eq!(u8_to_speed(132), 49152);
+        assert_eq!(speed_to_u8(u16::MAX), 135);
+        assert_eq!(u8_to_speed(135), 61440);
+    }
+
+    #[test]
+    fn test_speed_round_trip_quantization() {
+        for speed in 0..=u16::MAX {
+            // Keep the leading bit and at most three mantissa bits.
+            let discarded_bits = (16 - speed.leading_zeros()).saturating_sub(4);
+            let expected = (speed >> discarded_bits) << discarded_bits;
+            assert_eq!(u8_to_speed(speed_to_u8(speed)), expected, "speed {}", speed);
+        }
+    }
+
     #[test]
     fn test_u8_to_speed() {
         tst_u8_to_speed(0);
