@@ -103,8 +103,7 @@ pub unsafe extern "C" fn BrotliEncoderCreateInstance(
             if ptr.is_null() {
                 return core::ptr::null_mut();
             }
-            let brotli_decoder_state_ptr =
-                core::mem::transmute::<*mut c_void, *mut BrotliEncoderState>(ptr);
+            let brotli_decoder_state_ptr = ptr.cast::<BrotliEncoderState>();
             core::ptr::write(brotli_decoder_state_ptr, to_box);
             brotli_decoder_state_ptr
         } else {
@@ -152,7 +151,7 @@ pub unsafe extern "C" fn BrotliEncoderDestroyInstance(state_ptr: *mut BrotliEnco
     if (*state_ptr).custom_allocator.alloc_func.is_some() {
         if let Some(free_fn) = (*state_ptr).custom_allocator.free_func {
             let _to_free = core::ptr::read(state_ptr);
-            let ptr = core::mem::transmute::<*mut BrotliEncoderState, *mut c_void>(state_ptr);
+            let ptr = state_ptr.cast::<c_void>();
             free_fn((*state_ptr).custom_allocator.opaque, ptr);
         }
     } else {
@@ -432,10 +431,7 @@ pub unsafe extern "C" fn BrotliEncoderMallocU8(
     size: usize,
 ) -> *mut u8 {
     if let Some(alloc_fn) = (*state_ptr).custom_allocator.alloc_func {
-        core::mem::transmute::<*mut c_void, *mut u8>(alloc_fn(
-            (*state_ptr).custom_allocator.opaque,
-            size,
-        ))
+        alloc_fn((*state_ptr).custom_allocator.opaque, size).cast::<u8>()
     } else {
         alloc_util::alloc_stdlib(size)
     }
@@ -448,10 +444,7 @@ pub unsafe extern "C" fn BrotliEncoderFreeU8(
     size: usize,
 ) {
     if let Some(free_fn) = (*state_ptr).custom_allocator.free_func {
-        free_fn(
-            (*state_ptr).custom_allocator.opaque,
-            core::mem::transmute::<*mut u8, *mut c_void>(data),
-        );
+        free_fn((*state_ptr).custom_allocator.opaque, data.cast::<c_void>());
     } else {
         alloc_util::free_stdlib(data, size);
     }
@@ -467,10 +460,7 @@ pub unsafe extern "C" fn BrotliEncoderMallocUsize(
             Some(alloc_size) => alloc_size,
             None => return core::ptr::null_mut(),
         };
-        core::mem::transmute::<*mut c_void, *mut usize>(alloc_fn(
-            (*state_ptr).custom_allocator.opaque,
-            alloc_size,
-        ))
+        alloc_fn((*state_ptr).custom_allocator.opaque, alloc_size).cast::<usize>()
     } else {
         alloc_util::alloc_stdlib(size)
     }
@@ -482,10 +472,7 @@ pub unsafe extern "C" fn BrotliEncoderFreeUsize(
     size: usize,
 ) {
     if let Some(free_fn) = (*state_ptr).custom_allocator.free_func {
-        free_fn(
-            (*state_ptr).custom_allocator.opaque,
-            core::mem::transmute::<*mut usize, *mut c_void>(data),
-        );
+        free_fn((*state_ptr).custom_allocator.opaque, data.cast::<c_void>());
     } else {
         alloc_util::free_stdlib(data, size);
     }
