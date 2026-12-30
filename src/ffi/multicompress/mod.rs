@@ -18,6 +18,7 @@ use brotli_decompressor::ffi::{slice_from_raw_parts_or_nil, slice_from_raw_parts
 use {core, enc};
 
 use super::alloc_util::BrotliSubclassableAllocator;
+use super::byte_ranges_overlap;
 use super::compressor;
 use crate::enc::backward_references::{BrotliEncoderParams, UnionHasher};
 use crate::enc::encode::{
@@ -134,6 +135,11 @@ pub unsafe extern "C" fn BrotliEncoderCompressMulti(
     let output_capacity = *encoded_size;
     *encoded_size = 0;
     compressor::catch_panic(|| {
+        // The input and the output must not become overlapping shared and mutable
+        // slices, as the decoder entry point also requires.
+        if byte_ranges_overlap(input, input_size, encoded, output_capacity) {
+            return 0;
+        }
         let param_values_slice = slice_from_raw_parts_or_nil(param_values, num_params);
         let input_slice = slice_from_raw_parts_or_nil(input, input_size);
         let output_slice = slice_from_raw_parts_or_nil_mut(encoded, output_capacity);
@@ -382,6 +388,11 @@ pub unsafe extern "C" fn BrotliEncoderCompressWorkPool(
     let output_capacity = *encoded_size;
     *encoded_size = 0;
     compressor::catch_panic(|| {
+        // The input and the output must not become overlapping shared and mutable
+        // slices, as the decoder entry point also requires.
+        if byte_ranges_overlap(input, input_size, encoded, output_capacity) {
+            return 0;
+        }
         let null_opaques = [core::ptr::null_mut::<c_void>(); MAX_THREADS];
         let alloc_opaque = if alloc_opaque_per_thread.is_null() {
             &null_opaques[..]

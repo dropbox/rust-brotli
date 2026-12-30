@@ -7,6 +7,7 @@ use std::{io, panic, thread};
 pub use brotli_decompressor::ffi::interface::c_void;
 use brotli_decompressor::ffi::{slice_from_raw_parts_or_nil, slice_from_raw_parts_or_nil_mut};
 
+use super::byte_ranges_overlap;
 use crate::concat::BroCatli;
 pub use crate::concat::BroCatliResult;
 pub type BroccoliResult = BroCatliResult;
@@ -87,6 +88,16 @@ pub unsafe extern "C" fn BroccoliConcatStream(
     output_buf_ptr: *mut *mut u8,
 ) -> BroccoliResult {
     catch_panic(|| {
+        // The input and the output must not become overlapping shared and mutable
+        // slices, as the decoder entry point also requires.
+        if byte_ranges_overlap(
+            *input_buf_ptr,
+            *available_in,
+            *output_buf_ptr,
+            *available_out,
+        ) {
+            return BroCatliResult::BrotliFileNotCraftedForConcatenation;
+        }
         let input_buf = slice_from_raw_parts_or_nil(*input_buf_ptr, *available_in);
         let output_buf = slice_from_raw_parts_or_nil_mut(*output_buf_ptr, *available_out);
         let mut input_offset = 0usize;
@@ -232,5 +243,34 @@ mod test {
             result,
             super::BroccoliResult::BrotliFileNotCraftedForConcatenation
         );
+    }
+
+    // Concatenating inside one buffer made the caller's input a `&[u8]` and its output
+    // an overlapping `&mut [u8]`; the entry point now reports it instead.
+    #[cfg(all(feature = "std", not(feature = "pass-through-ffi-panics")))]
+    #[test]
+    fn test_concat_stream_rejects_overlapping_input_and_output() {
+        let mut state: super::BroccoliState = super::BroccoliCreateInstanceWithWindowSize(22);
+        let mut buffer = [b';'; 32];
+        let base = buffer.as_mut_ptr();
+        let mut input_buf: *const u8 = base;
+        let mut available_in = 1usize;
+        let mut output_buf = base;
+        let mut available_out = buffer.len();
+        let result = unsafe {
+            super::BroccoliConcatStream(
+                &mut state,
+                &mut available_in,
+                &mut input_buf,
+                &mut available_out,
+                &mut output_buf,
+            )
+        };
+        assert_eq!(
+            result,
+            super::BroccoliResult::BrotliFileNotCraftedForConcatenation
+        );
+        assert_eq!(available_in, 1);
+        assert_eq!(available_out, buffer.len());
     }
 }

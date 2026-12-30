@@ -17,6 +17,7 @@ use brotli_decompressor::ffi::{
 };
 
 use super::alloc_util::BrotliSubclassableAllocator;
+use super::byte_ranges_overlap;
 use crate::enc::encode::BrotliEncoderDestroyInstance as InternalBrotliEncoderDestroyInstance;
 use crate::enc::encode::BrotliEncoderStateStruct;
 
@@ -240,6 +241,12 @@ unsafe extern "C" fn CBrotliEncoderCompress(
     encoded_buffer: *mut u8,
 ) -> i32 {
     catch_panic(|| {
+        // The input and the output must not become overlapping shared and mutable
+        // slices, as the decoder entry point also requires.
+        if byte_ranges_overlap(input_buffer, input_size, encoded_buffer, *encoded_size) {
+            *encoded_size = 0;
+            return 0;
+        }
         let input_buf = slice_from_raw_parts_or_nil(input_buffer, input_size);
         let encoded_buf = slice_from_raw_parts_or_nil_mut(encoded_buffer, *encoded_size);
         let allocators = CAllocator {
@@ -374,18 +381,30 @@ unsafe extern "C" fn CBrotliEncoderCompressStream(
             3 => InternalOp::BROTLI_OPERATION_EMIT_METADATA,
             _ => return 0,
         };
+        let input_ptr = if *available_in != 0 {
+            *input_buf_ptr
+        } else {
+            core::ptr::null()
+        };
+        let output_ptr = if *available_out != 0 {
+            *output_buf_ptr
+        } else {
+            core::ptr::null_mut()
+        };
+        // The input and the output must not become overlapping shared and mutable
+        // slices, as the decoder entry point also requires.
+        if byte_ranges_overlap(input_ptr, *available_in, output_ptr, *available_out) {
+            return 0;
+        }
         {
             let (input_buf, input_any): (&[u8], bool) = if *available_in != 0 {
-                (
-                    slice_from_raw_parts_or_nil(*input_buf_ptr, *available_in),
-                    true,
-                )
+                (slice_from_raw_parts_or_nil(input_ptr, *available_in), true)
             } else {
                 (&[], false)
             };
             let (output_buf, output_any): (&mut [u8], bool) = if *available_out != 0 {
                 (
-                    slice_from_raw_parts_or_nil_mut(*output_buf_ptr, *available_out),
+                    slice_from_raw_parts_or_nil_mut(output_ptr, *available_out),
                     true,
                 )
             } else {
@@ -703,6 +722,71 @@ mod test {
             );
             assert_eq!(total_out, written);
             BrotliEncoderDestroyInstance(state);
+        }
+    }
+
+    // Compressing inside one buffer made the caller's input a `&[u8]` and its output
+    // an overlapping `&mut [u8]`; both entry points now report it instead.
+    #[cfg(feature = "std")]
+    #[test]
+    fn test_overlapping_input_and_output_are_rejected() {
+        unsafe {
+            let mut buffer = [b'a'; 256];
+            let base = buffer.as_mut_ptr();
+
+            let state = BrotliEncoderCreateInstance(None, None, core::ptr::null_mut());
+            assert!(!state.is_null());
+            let mut available_in = 16usize;
+            let mut next_in: *const u8 = base;
+            let mut available_out = buffer.len();
+            let mut next_out = base;
+            assert_eq!(
+                CBrotliEncoderCompressStream(
+                    state,
+                    BrotliEncoderOperation::BROTLI_OPERATION_FINISH as u32,
+                    &mut available_in,
+                    &mut next_in,
+                    &mut available_out,
+                    &mut next_out,
+                    core::ptr::null_mut(),
+                ),
+                0
+            );
+            assert_eq!(available_in, 16);
+            assert_eq!(available_out, buffer.len());
+            BrotliEncoderDestroyInstance(state);
+
+            // The output buffer starting one byte past the end of the input is fine.
+            let mut encoded_size = buffer.len() - 16;
+            assert_eq!(
+                CBrotliEncoderCompress(
+                    5,
+                    22,
+                    BrotliEncoderMode::BROTLI_MODE_GENERIC as u32,
+                    16,
+                    base,
+                    &mut encoded_size,
+                    base.add(16),
+                ),
+                1
+            );
+            assert!(encoded_size > 0);
+
+            // One byte of overlap is not.
+            let mut encoded_size = buffer.len() - 15;
+            assert_eq!(
+                CBrotliEncoderCompress(
+                    5,
+                    22,
+                    BrotliEncoderMode::BROTLI_MODE_GENERIC as u32,
+                    16,
+                    base,
+                    &mut encoded_size,
+                    base.add(15),
+                ),
+                0
+            );
+            assert_eq!(encoded_size, 0);
         }
     }
 }

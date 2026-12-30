@@ -586,3 +586,56 @@ fn test_compress_work_pool_zeroes_encoded_size_on_failure() {
     assert_eq!(ret, 0);
     assert_eq!(encoded_size, 0);
 }
+
+// Compressing inside one buffer made the caller's input a `&[u8]` and its output an
+// overlapping `&mut [u8]`; both multi-threaded entry points now report it instead.
+#[test]
+fn test_overlapping_input_and_output_are_rejected() {
+    let mut buffer = [b'a'; 256];
+    let base = buffer.as_mut_ptr();
+    let params = [
+        BrotliEncoderParameter::BROTLI_PARAM_QUALITY,
+        BrotliEncoderParameter::BROTLI_PARAM_LGWIN,
+    ];
+    let values = [5u32, 16];
+    unsafe {
+        let mut encoded_size = buffer.len() - 15;
+        assert_eq!(
+            BrotliEncoderCompressMulti(
+                params.len(),
+                params.as_ptr(),
+                values.as_ptr(),
+                16,
+                base,
+                &mut encoded_size,
+                base.add(15),
+                4,
+                None,
+                None,
+                core::ptr::null_mut(),
+            ),
+            0
+        );
+        assert_eq!(encoded_size, 0);
+
+        let mut encoded_size = buffer.len() - 15;
+        let wp = BrotliEncoderCreateWorkPool(8, None, None, core::ptr::null_mut());
+        let ret = BrotliEncoderCompressWorkPool(
+            wp,
+            params.len(),
+            params.as_ptr(),
+            values.as_ptr(),
+            16,
+            base,
+            &mut encoded_size,
+            base.add(15),
+            4,
+            None,
+            None,
+            core::ptr::null_mut(),
+        );
+        BrotliEncoderDestroyWorkPool(wp);
+        assert_eq!(ret, 0);
+        assert_eq!(encoded_size, 0);
+    }
+}
